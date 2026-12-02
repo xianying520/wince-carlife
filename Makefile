@@ -111,7 +111,7 @@ $(CLIENT_EXE): $(BUILD)/huclient.o $(BUILD)/carlife.o
 	$(CC) $(LDFLAGS) -o $@ $^ $(CORELIB) $(NETLIB)
 
 # ⭐ 最终程序：收帧 → nanojpeg 解码 → 显示 → 触摸回传
-viewer: $(VIEWER_EXE)
+viewer: $(VIEWER_EXE) $(MJPEG_EXE)
 	@echo "==> 最终程序: $(VIEWER_EXE)"
 	@ls -l $(VIEWER_EXE)
 
