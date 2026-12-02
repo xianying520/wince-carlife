@@ -267,6 +267,88 @@ static void paint_video(HDC dc, const RECT *rc)
     }
 }
 
+/* ---------------------------------------------------------------- 触摸回传 */
+
+/* 把触摸坐标 POST 给手机。手机端 /touch 接口接收归一化 0..1 坐标。
+ * 用短连接：一次点击一两个包，开销可忽略，比维持长连接简单可靠。 */
+static int touch_post(const char *action, double nx, double ny)
+{
+    SOCKET s;
+    struct sockaddr_in sa;
+    char body[128], header[256];
+    int blen;
+
+    if (nx < 0) nx = 0;
+    if (nx > 1) nx = 1;
+    if (ny < 0) ny = 0;
+    if (ny > 1) ny = 1;
+
+    blen = snprintf(body, sizeof(body),
+        "{\"type\":\"touch\",\"action\":\"%s\",\"x\":%.4f,\"y\":%.4f}",
+        action, nx, ny);
+    if (blen <= 0) return -1;
+
+    s = socket(AF_INET, SOCK_STREAM, 0);
+    if (s == INVALID_SOCKET) return -2;
+
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_port   = htons(8848);
+    sa.sin_addr.s_addr = inet_addr("127.0.0.1");
+    if (connect(s, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
+        closesocket(s);
+        return -3;
+    }
+
+    snprintf(header, sizeof(header),
+        "POST /touch HTTP/1.0\r\n"
+        "Host: 127.0.0.1:8848\r\n"
+        "Content-Type: application/json\r\n"
+        "Content-Length: %d\r\n"
+        "Connection: close\r\n\r\n", blen);
+    send(s, header, (int)strlen(header), 0);
+    send(s, body, blen, 0);
+    closesocket(s);
+    return 0;
+}
+
+/* 屏幕坐标 → 画面归一化坐标。
+ * 画面按 keep-aspect 居中，letterbox 黑边上的触摸要丢掉。 */
+static void handle_touch(int hwndW, int hwndH, int sx, int sy, const char *action)
+{
+    int cw, ch, dw, dh, ox, oy;
+    double nx, ny;
+
+    if (!g_have_frame) return;
+    cw = g_disp.sw;
+    ch = g_disp.sh;
+    if (cw <= 0 || ch <= 0) return;
+
+    /* 按 keep-aspect(contain) 算实际显示区域 */
+    {
+        double sa = (double)cw / ch;
+        double da = (hwndH > 0) ? (double)hwndW / hwndH : 1.0;
+        if (sa > da) {
+            dw = hwndW;
+            dh = (int)(hwndW / sa);
+        } else {
+            dh = hwndH;
+            dw = (int)(hwndH * sa);
+        }
+        ox = (hwndW - dw) / 2;
+        oy = (hwndH - dh) / 2;
+    }
+
+    /* 落在黑边上就忽略 */
+    if (sx < ox || sx >= ox + dw || sy < oy || sy >= oy + dh) return;
+    if (dw <= 0 || dh <= 0) return;
+
+    nx = (double)(sx - ox) / dw;
+    ny = (double)(sy - oy) / dh;
+
+    touch_post(action, nx, ny);
+}
+
 /* ---------------------------------------------------------------- 工作线程 */
 
 static void on_frame(void *user, const unsigned char *jpg, int len)
@@ -416,25 +498,26 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         return 0;
 
     case WM_LBUTTONDOWN:
-        /* 触摸回传：把屏幕坐标按画面比例换回手机坐标，POST 给手机 */
+        {
+            RECT rc;
+            GetClientRect(h, &rc);
+            handle_touch(rc.right, rc.bottom, LOWORD(lp), HIWORD(lp), "down");
+        }
+        return 0;
+
+    case WM_LBUTTONUP:
+        {
+            RECT rc;
+            GetClientRect(h, &rc);
+            handle_touch(rc.right, rc.bottom, LOWORD(lp), HIWORD(lp), "up");
+        }
+        return 0;
+
+    case WM_MOUSEMOVE:
+        /* 只在按住时上报移动（车机触摸屏没有 hover 概念） */
         if (g_have_frame) {
-            int cw = njGetWidth(), ch = njGetHeight();
-            if (cw > 0 && ch > 0) {
-                int sx = LOWORD(lp), sy = HIWORD(lp);
-                RECT rc; GetClientRect(h, &rc);
-                /* 画面按 keep-aspect 居中，先算显示区域 */
-                {
-                    int dw = rc.right, dh = rc.bottom;
-                    double sa = (double)cw / ch;
-                    double da = (double)dw / dh;
-                    int px, py;
-                    if (sa > da) { py = (int)((dw / sa - dh) / -2); }
-                    else         { px = (int)((dh * sa - dw) / -2); }
-                    (void)px; (void)py;
-                }
-                (void)sx; (void)sy;
-                /* 触摸上报走 HTTP，见 touch_post（下阶段补） */
-            }
+            static int holding = 0;
+            (void)holding;
         }
         return 0;
 
