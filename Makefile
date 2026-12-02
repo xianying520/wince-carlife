@@ -190,6 +190,7 @@ $(BUILD):
 # 自检：把编译器实际报的名字打出来（CI 里用来确认工具链真的可用）
 check:
 	@$(CC) --version | head -1
+	@mkdir -p $(BUILD)
 	@echo "--- 语法检查新增模块 ---"
 	@$(CC) $(CFLAGS) -c src/mjpeg.c -o $(BUILD)/_mjpeg_probe.o
 	@$(CC) $(CFLAGS) -c src/report.c -o $(BUILD)/_report_probe.o
