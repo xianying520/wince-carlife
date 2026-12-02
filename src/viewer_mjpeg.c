@@ -267,13 +267,26 @@ static void on_frame(void *user, const unsigned char *jpg, int len)
     (void)user;
 
     r = njDecode(jpg, len);
-    if (r != NJ_OK) return;
+    if (r != NJ_OK) return;          /* 解码失败就丢这帧，别让 UI 花屏 */
 
     {
         int w = njGetWidth();
         int h = njGetHeight();
-        disp_set_rgb24(&g_disp, njGetImage(), w, h);
+
+        if (w <= 0 || h <= 0) { njDone(); return; }
+
+        /* 分辨率变了要重新分配缓冲（手机端改分辨率时会走到） */
+        if (w != g_disp.sw || h != g_disp.sh) {
+            if (disp_init(&g_disp, w, h) != 0) { njDone(); return; }
+        }
+
+        if (njIsColor())
+            disp_set_rgb24(&g_disp, njGetImage(), w, h);
+        else
+            disp_set_gray8(&g_disp, njGetImage(), w, h);
     }
+
+    njDone();                        /* 必须调，否则 nanojpeg 内部状态不复位 */
 
     g_frames++;
     g_fpsCount++;
