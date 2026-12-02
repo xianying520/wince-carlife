@@ -89,52 +89,73 @@ static void set_step(int i, int st)
 
 /* ---------------------------------------------------------------- 绘制 */
 
-/* 画一个大圆环进度：pct = 0..100
- * 用 GDI 的 Arc + 粗画笔实现，不用浮点（WinCE 的 GCC 对 __builtin_cos 支持不稳，
- * 而且 libm 不一定链得上）。角度按 1/100 圆周映射。 */
+/* CeGCC 的 coredll 导入表里没有 TextOutW/Arc，只有 DrawTextW/Ellipse/Rectangle。
+ * 这两个函数是全项目验证过能链接的，所有绘制都走它们。 */
+static void draw_text(HDC dc, int x, int y, const WCHAR *t, COLORREF col)
+{
+    RECT r;
+    SetTextColor(dc, col);
+    SetBkMode(dc, TRANSPARENT);
+    r.left = x; r.top = y; r.right = x + 2000; r.bottom = y + 40;
+    DrawTextW(dc, t, -1, &r, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+}
+
+static void draw_text_c(HDC dc, int cx, int y, const WCHAR *t, COLORREF col)
+{
+    RECT r;
+    SIZE sz;
+    int x = cx;
+    SetBkMode(dc, TRANSPARENT);
+    if (GetTextExtentPoint32W(dc, t, (int)wcslen(t), &sz) && sz.cx > 0)
+        x = cx - sz.cx / 2;
+    SetTextColor(dc, col);
+    r.left = x; r.top = y; r.right = x + 2000; r.bottom = y + 40;
+    DrawTextW(dc, t, -1, &r, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+}
+
+
+/* 状态环：cdll 没有 Arc，用 Ellipse 画环 + 底部进度条表示进度。
+ * 视觉上仍是仪表盘：外圈是状态色，底部一条进度条指示步骤完成度。 */
 static void draw_ring(HDC dc, int cx, int cy, int r, int pct, COLORREF col)
 {
     HPEN pen, old;
     int d = r * 2;
+    (void)d;
 
-    /* 底盘 */
-    pen = CreatePen(PS_SOLID, 4, C_LINE);
+    /* 外环 */
+    pen = CreatePen(PS_SOLID, 5, col);
     old = (HPEN)SelectObject(dc, pen);
-    Arc(dc, cx - r, cy - r, cx + r, cy + r, cx + r, cy, cx - r, cy);
+    Ellipse(dc, cx - r, cy - r, cx + r, cy + r);
     SelectObject(dc, old);
     DeleteObject(pen);
 
-    if (pct <= 0) return;
-    if (pct > 100) pct = 100;
+    /* 内环（细、暗），形成双环观感 */
+    pen = CreatePen(PS_SOLID, 2, C_LINE);
+    old = (HPEN)SelectObject(dc, pen);
+    Ellipse(dc, cx - r + 10, cy - r + 10, cx + r - 10, cy + r - 10);
+    SelectObject(dc, old);
+    DeleteObject(pen);
 
-    /* 进度弧：从 12 点方向顺时针扫 pct% 圈 */
-    {
-        /* 端点角度：从正上方(-90°)顺时针走 pct/100 * 360° */
-        int deg = (pct * 360) / 100 - 90;
-        int ex, ey;
-        /* 用整数查表：sin/cos 的 5° 步长近似，误差 1~2 像素，肉眼不可见 */
-        static const int SIN[73] = {
-             0, 87,174,259,342,423,500,574,643,707,766,819,866,906,940,966,
-           985,996,1000,996,985,966,940,906,866,819,766,707,643,574,500,423,
-           342,259,174, 87,  0,-87,-174,-259,-342,-423,-500,-574,-643,-707,
-          -766,-819,-866,-906,-940,-966,-985,-996,-1000,-996,-985,-966,
-          -940,-906,-866,-819,-766,-707,-643,-574,-500,-423,-342,-259,-174,-87,0
-        };
-        int idx = (deg + 90 + 360) % 360;   /* 0..359 */
-        int i5  = idx / 5;
-        int c, s2;
-        if (i5 < 0) i5 = 0;
-        if (i5 > 71) i5 = 71;
-        c  = SIN[(i5 + 18) % 72];           /* cos = sin(x+90) */
-        s2 = SIN[i5];
-        ex = cx + (int)((long)r * c / 1000);
-        ey = cy + (int)((long)r * s2 / 1000);
-        pen = CreatePen(PS_SOLID, 6, col);
-        old = (HPEN)SelectObject(dc, pen);
-        Arc(dc, cx - r, cy - r, cx + r, cy + r, cx, cy - r, ex, ey);
-        SelectObject(dc, old);
-        DeleteObject(pen);
-        (void)d;
+    /* 底部进度条：宽度按 pct 填充 */
+    if (pct > 0) {
+        RECT bar, fill;
+        HBRUSH b, b2;
+        int barW = r * 2;
+        int barH = 8;
+        int barX = cx - r;
+        int barY = cy + r + 10;
+
+        bar.left = barX; bar.top = barY;
+        bar.right = barX + barW; bar.bottom = barY + barH;
+        b = CreateSolidBrush(C_LINE);
+        FillRect(dc, &bar, b);
+        DeleteObject(b);
+
+        fill = bar;
+        fill.right = barX + (barW * pct) / 100;
+        b2 = CreateSolidBrush(col);
+        FillRect(dc, &fill, b2);
+        DeleteObject(b2);
     }
 }
 
@@ -180,26 +201,16 @@ static void paint_connect(HDC dc, const RECT *rc)
         /* 环内文字 */
         {
             const WCHAR *t = g_connected ? L"已连接" : L"连接中";
-            SetTextColor(dc, g_connected ? C_ACCENT2 : C_ACCENT);
-            SelectObject(dc, GetStockObject(DEFAULT_GUI_FONT));
-            {
-                SIZE sz; GetTextExtentPoint32W(dc, t, (int)wcslen(t), &sz);
-                TextOutW(dc, cx - sz.cx / 2, cy - sz.cy / 2 - 6, t, (int)wcslen(t));
-            }
+            draw_text_c(dc, cx, cy - 14, t, g_connected ? C_ACCENT2 : C_ACCENT);
         }
 
         /* 状态文字 */
-        SetTextColor(dc, C_TEXT);
-        {
-            SIZE sz; GetTextExtentPoint32W(dc, g_status, (int)wcslen(g_status), &sz);
-            TextOutW(dc, cx - sz.cx / 2, cy + r + 26, g_status, (int)wcslen(g_status));
-        }
+        draw_text_c(dc, cx, cy + r + 26, g_status, C_TEXT);
 
         /* 车机信息 */
-        SetTextColor(dc, C_DIM);
         if (g_sys.width > 0) {
             wsprintfW(buf, L"%d x %d   %d 位色", g_sys.width, g_sys.height, g_sys.bpp);
-            TextOutW(dc, 32, 24, buf, (int)wcslen(buf));
+            draw_text(dc, 32, 20, buf, C_DIM);
         }
 
         /* 步骤列表 */
@@ -210,18 +221,17 @@ static void paint_connect(HDC dc, const RECT *rc)
                            : (g_stepState[i] == 1) ? C_ACCENT
                            : (g_stepState[i] == 3) ? C_ERR : C_LINE;
                 draw_dot(dc, 48, y0 + i * 26, 5, c);
-                SetTextColor(dc, (g_stepState[i] == 0) ? C_DIM : C_TEXT);
-                TextOutW(dc, 66, y0 + i * 26 - 9, g_stepName[i],
-                         (int)wcslen(g_stepName[i]));
+                draw_text(dc, 66, y0 + i * 26 - 10, g_stepName[i],
+                          (g_stepState[i] == 0) ? C_DIM : C_TEXT);
             }
         }
 
         /* 右下角提示 */
-        SetTextColor(dc, C_DIM);
         {
             const WCHAR *tip = L"用 USB 线连接车机与手机";
-            SIZE sz; GetTextExtentPoint32W(dc, tip, (int)wcslen(tip), &sz);
-            TextOutW(dc, w - sz.cx - 24, h - sz.cy - 20, tip, (int)wcslen(tip));
+            SIZE sz;
+            if (GetTextExtentPoint32W(dc, tip, (int)wcslen(tip), &sz))
+                draw_text(dc, w - sz.cx - 24, h - 32, tip, C_DIM);
         }
     }
 }
@@ -244,17 +254,15 @@ static void paint_video(HDC dc, const RECT *rc)
         FillRect(dc, &bar, b);
         DeleteObject(b);
 
-        SetBkMode(dc, TRANSPARENT);
         wsprintfW(buf, L"%d fps   %d 帧   %d x %d",
                   g_fps, g_frames, g_sys.width, g_sys.height);
-        SetTextColor(dc, C_ACCENT);
-        TextOutW(dc, 8, 4, buf, (int)wcslen(buf));
+        draw_text(dc, 8, 1, buf, C_ACCENT);
 
-        SetTextColor(dc, C_DIM);
         {
-            const WCHAR *r = L"已连接车机";
-            SIZE sz; GetTextExtentPoint32W(dc, r, (int)wcslen(r), &sz);
-            TextOutW(dc, rc->right - sz.cx - 8, 4, r, (int)wcslen(r));
+            const WCHAR *rt = L"已连接车机";
+            SIZE sz;
+            if (GetTextExtentPoint32W(dc, rt, (int)wcslen(rt), &sz))
+                draw_text(dc, rc->right - sz.cx - 8, 1, rt, C_DIM);
         }
     }
 }
