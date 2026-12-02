@@ -33,10 +33,11 @@ MAIN_EXE   := $(BUILD)/WinCE-CarLifeHU.exe
 PROBE_EXE  := $(BUILD)/WinCE-NetProbe.exe
 CLIENT_EXE := $(BUILD)/WinCE-CarLifeClient.exe
 VIEWER_EXE := $(BUILD)/XianyCar+.exe
+MJPEG_EXE  := $(BUILD)/CarModeLite.exe
 
-.PHONY: all main probe client viewer check clean
+.PHONY: all main probe client viewer mjpeg check clean
 
-all: main probe client viewer
+all: main probe client viewer mjpeg
 
 main: $(MAIN_EXE)
 	@echo "==> 主程序: $(MAIN_EXE)"
@@ -113,6 +114,23 @@ $(CLIENT_EXE): $(BUILD)/huclient.o $(BUILD)/carlife.o
 viewer: $(VIEWER_EXE)
 	@echo "==> 最终程序: $(VIEWER_EXE)"
 	@ls -l $(VIEWER_EXE)
+
+mjpeg: $(MJPEG_EXE)
+	@echo "==> MJPEG 版: $(MJPEG_EXE)"
+	@ls -l $(MJPEG_EXE)
+
+$(MJPEG_EXE): $(BUILD)/viewer_mjpeg.o $(BUILD)/mjpeg.o $(BUILD)/report.o \
+              $(BUILD)/display.o $(BUILD)/nanojpeg.o
+	$(CC) $(LDFLAGS) -o $@ $^ $(CORELIB) $(NETLIB)
+
+$(BUILD)/mjpeg.o: src/mjpeg.c src/mjpeg.h | $(BUILD)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(BUILD)/report.o: src/report.c src/report.h | $(BUILD)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(BUILD)/viewer_mjpeg.o: src/viewer_mjpeg.c src/mjpeg.h src/report.h src/display.h src/third_party/nanojpeg.h | $(BUILD)
+	$(CC) $(CFLAGS) -c $< -o $@
 
 $(BUILD)/viewer.o: src/viewer.c src/carlife.h src/display.h src/adbproxy.h src/third_party/nanojpeg.h $(if $(H264_OBJS),src/h264dec.h) | $(BUILD)
 	$(CC) $(CFLAGS) $(H264_FLAG) -c $< -o $@
