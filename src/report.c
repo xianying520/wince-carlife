@@ -35,26 +35,28 @@ void report_collect(SYSINFO *si)
         }
     }
 
-    /* 平台字符串：不同 HW 厂商实现不同，取不到就留空 */
+    /* 平台字符串：CE 上 SPI_GETOEMINFO 不一定有，用确定存在的 SYSTEM_INFO 兜底。
+       OEM 名字对本项目只是显示用，取不到不影响功能。 */
     {
-        WCHAR plat[64];
-        plat[0] = 0;
-        if (SystemParametersInfoW(SPI_GETOEMINFO, sizeof(plat), plat, 0) && plat[0]) {
-            WideCharToMultiByte(CP_ACP, 0, plat, -1, si->platform, sizeof(si->platform) - 1, 0, 0);
-        }
-        if (!si->platform[0]) {
-            strncpy(si->platform, "WinCE", sizeof(si->platform) - 1);
-        }
-    }
+        SYSTEM_INFO sysinfo;
+        memset(&sysinfo, 0, sizeof(sysinfo));
+        GetSystemInfo(&sysinfo);
+        strncpy(si->platform, "WinCE", sizeof(si->platform) - 1);
 
-    /* CPU：WinCE 没有统一 API，用环境变量兜底 */
-    {
-        char cpu[64];
-        cpu[0] = 0;
-        if (GetEnvironmentVariableA("PROCESSOR_IDENTIFIER", cpu, sizeof(cpu)) > 0 && cpu[0]) {
-            strncpy(si->cpu, cpu, sizeof(si->cpu) - 1);
-        } else {
-            strncpy(si->cpu, "ARM", sizeof(si->cpu) - 1);
+        /* 处理器架构：这份信息对排查「车机到底什么 U」最有用 */
+        switch (sysinfo.wProcessorArchitecture) {
+        case 5:  strncpy(si->cpu, "ARM", sizeof(si->cpu) - 1); break;
+        case 0:  strncpy(si->cpu, "x86", sizeof(si->cpu) - 1); break;
+        case 9:  strncpy(si->cpu, "MIPS", sizeof(si->cpu) - 1); break;
+        case 10: strncpy(si->cpu, "SHx", sizeof(si->cpu) - 1); break;
+        default: strncpy(si->cpu, "ARM", sizeof(si->cpu) - 1); break;
+        }
+        /* 带上处理器数量，信息更实用 */
+        {
+            char tmp[64];
+            snprintf(tmp, sizeof(tmp), "%s x%d", si->cpu, (int)sysinfo.dwNumberOfProcessors);
+            strncpy(si->cpu, tmp, sizeof(si->cpu) - 1);
+            si->cpu[sizeof(si->cpu) - 1] = 0;
         }
     }
 
