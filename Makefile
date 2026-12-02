@@ -111,7 +111,7 @@ $(CLIENT_EXE): $(BUILD)/huclient.o $(BUILD)/carlife.o
 	$(CC) $(LDFLAGS) -o $@ $^ $(CORELIB) $(NETLIB)
 
 # ⭐ 最终程序：收帧 → nanojpeg 解码 → 显示 → 触摸回传
-viewer: $(VIEWER_EXE) $(MJPEG_EXE)
+viewer: $(VIEWER_EXE)
 	@echo "==> 最终程序: $(VIEWER_EXE)"
 	@ls -l $(VIEWER_EXE)
 
@@ -190,6 +190,12 @@ $(BUILD):
 # 自检：把编译器实际报的名字打出来（CI 里用来确认工具链真的可用）
 check:
 	@$(CC) --version | head -1
+	@echo "--- 语法检查新增模块 ---"
+	@$(CC) $(CFLAGS) -c src/mjpeg.c -o $(BUILD)/_mjpeg_probe.o
+	@$(CC) $(CFLAGS) -c src/report.c -o $(BUILD)/_report_probe.o
+	@$(CC) $(CFLAGS) -c src/viewer_mjpeg.c -o $(BUILD)/_viewer_probe.o
+	@rm -f $(BUILD)/_mjpeg_probe.o $(BUILD)/_report_probe.o $(BUILD)/_viewer_probe.o
+	@echo "--- 新增模块语法检查通过 ---"
 
 clean:
 	rm -rf $(BUILD)
