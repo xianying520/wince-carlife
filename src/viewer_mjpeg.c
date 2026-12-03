@@ -59,6 +59,7 @@ static WCHAR     g_status[128] = L"Starting ...";
 static SYSINFO   g_sys;
 static int       g_connected = 0;
 static int       g_have_frame = 0;
+static int       g_reported = 0;      /* 车机信息是否已上报过（只报一次） */
 static WCHAR     g_reason[192] = L"";
 #define BTN_EXIT_W 76
 #define BTN_EXIT_H 30
@@ -457,11 +458,19 @@ static DWORD WINAPI worker(LPVOID param)
         set_step(2, 1);
 
         /* 报到：手机收到就知道车机连上了，把开始按钮点亮 */
-        report_collect(&si);
-        if (report_send("127.0.0.1", localPort, &si) == 0) {
-            set_step(2, 2);
-            cl_log("车机信息已上报");
+        /* 报到只发一次就够 —— 每次重连都发等于给 USB 上行再加一份负担。
+         * （手机端只需要知道「车机连上了」，重复上报没有意义） */
+        if (!g_reported) {
+            report_collect(&si);
+            if (report_send("127.0.0.1", localPort, &si) == 0) {
+                g_reported = 1;
+                set_step(2, 2);
+                cl_log("车机信息已上报");
+            }
         } else {
+            set_step(2, 2);
+        }
+        if (!g_reported) {
             /* 上报都要连 8848，失败基本等于「手机端没在跑」 */
             wcscpy(g_reason, L"No answer from phone - is the phone app open?");
             cl_log("车机信息上报失败（端口 %d）：手机端 8848 可能没在监听", localPort);
@@ -506,7 +515,22 @@ static DWORD WINAPI worker(LPVOID param)
         }
         }
 
-        Sleep(1200);
+        /* ⚠ 重连间隔不能太短。
+         *
+         *   实机日志（carlife-log.txt）：
+         *     每 1.2 秒重连一次 → 每次都发一遍 OPEN（24 字节）
+         *     而手机正在大量下行推帧，USB 上行被挤满：
+         *       「写设备 0/24 字节，耗时 1232 毫秒（没写完，驱动收不下）」
+         *     → 开通道失败 → 连接被关 → 立刻再重连 → 写风暴
+         *   一旦进入这个循环，就再也开不出通道了。
+         *
+         *   改成退避：3 秒起，每失败一次加 1 秒，最多 10 秒。
+         *   短暂故障能自愈，长期故障也不会把 USB 上行走廊堵死。 */
+        {
+            int waitMs = 3000 + (attempt > 7 ? 7 : attempt) * 1000;
+            if (waitMs > 10000) waitMs = 10000;
+            Sleep(waitMs);
+        }
         attempt++;
         if (attempt > 500) break;
     }
