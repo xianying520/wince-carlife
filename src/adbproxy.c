@@ -176,6 +176,15 @@ static volatile int g_stop;
 static volatile int g_running;
 static char      g_status[256];
 static unsigned long g_tx_bytes, g_rx_bytes;
+/* 逐环诊断计数：定位「手机在推、车机收不到」到底断在哪一环。
+ *   pumpN   = adb_pump 被调用的次数
+ *   pumpOk  = 其中返回正数（有新数据）的次数
+ *   recvN   = adb_recv 从通道取到数据的次数
+ *   recvB   = adb_recv 累计取到的字节
+ *   pushB   = 推进本地待发缓冲的字节
+ *   flushB  = 真正写到本地 socket 的字节 */
+static unsigned long g_diagPumpN, g_diagPumpOk, g_diagRecvN, g_diagRecvB,
+                     g_diagPushB, g_diagFlushB;
 /* 最近一次把本地数据写进设备的时刻（毫秒）——见下方「批处理宽限期」 */
 static unsigned long g_last_tx_ms;
 /* 上行之后多少毫秒内不做阻塞读（见「批处理宽限期」那段说明）。
@@ -546,6 +555,7 @@ static void conn_flush_local(int i)
             if (n < g_conn[i].out_len)
                 memmove(g_conn[i].out, g_conn[i].out + n,
                         (size_t)(g_conn[i].out_len - n));
+            g_diagFlushB += (unsigned long)n;
             g_conn[i].out_len -= n;
             g_rx_bytes += (unsigned long)n;
         } else if (n < 0 && WSAGetLastError() == WSAEWOULDBLOCK) {
@@ -578,6 +588,7 @@ static void conn_push_to_local(int i, const unsigned char *d, int n)
     }
     memcpy(g_conn[i].out + g_conn[i].out_len, d, (size_t)n);
     g_conn[i].out_len += n;
+    g_diagPushB += (unsigned long)n;
 
     /* ★ 把 CMD 通道收到的头几个字节原样打出来。
      *   现象：七条通道全开、0x18001 也发出去了，紧接着 cl 就报「读负载失败」，
@@ -1043,6 +1054,11 @@ static ADBP_THREAD_RET ADBP_API adbp_thread(ADBP_THREAD_ARG arg)
             /* 内存相关计数一起打：崩溃前如果它们在涨，就是泄漏 */
             ADBP_LOG("   [转发] 上行 %lu 字节 / 下行 %lu 字节 · 待发 %d/%d · 通道缓冲 %d",
                      g_tx_bytes, g_rx_bytes, pending, ocap, adb_rx_cap_total());
+            /* 逐环：pump(调用/有数据) → recv(次数/字节) → push → flush
+             * 哪一环是 0，断点就在它前面。 */
+            ADBP_LOG("   [逐环] pump %lu/%lu · recv %lu 次 %lu 字节 · push %lu · flush %lu",
+                     g_diagPumpN, g_diagPumpOk, g_diagRecvN, g_diagRecvB,
+                     g_diagPushB, g_diagFlushB);
         }
         fd_set rf;
         struct timeval tv;
@@ -1303,6 +1319,8 @@ static ADBP_THREAD_RET ADBP_API adbp_thread(ADBP_THREAD_ARG arg)
                  * 由上面的宽限期控制，不是靠这里的超时值。 */
                 r = adb_pump(&g_adb, 0);
                 ADBP_UNLOCK();
+                g_diagPumpN++;
+                if (r > 0) g_diagPumpOk++;
                 {
                     static int dbret;
                     if (dbret < 6) { dbret++; ADBP_LOG("   [转发] 阻塞读返回 r=%d", r); }
@@ -1327,6 +1345,8 @@ static ADBP_THREAD_RET ADBP_API adbp_thread(ADBP_THREAD_ARG arg)
                   n = adb_recv(&g_adb, g_conn[i].chan, buf, ADBP_BUF);
                   ADBP_UNLOCK();
                   if (n <= 0) break;
+                  g_diagRecvN++;
+                  g_diagRecvB += (unsigned long)n;
                   conn_push_to_local(i, buf, n);
                   if (!g_conn[i].used) break;
               }
