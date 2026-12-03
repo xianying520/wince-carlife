@@ -29,6 +29,15 @@ LDFLAGS ?= -s
 CORELIB ?= -lcoredll
 NETLIB  ?= -lws2
 
+# ⚠ 真机验证过的链接参数，独立于上面三个可覆盖变量。
+#   workflow 的「探测子系统旗标」步骤依赖 runner 上的 arm-mingw32ce-gcc，
+#   而那个工具链是静态链接的 x86-64 二进制，runner 的 glibc 一升级就可能跑不起来，
+#   探测失败后 WINCE_* 是空串，会把 -lcoredll / -lws2 一起抹掉。
+#   这两个程序只需要 coredll + ws2，不需要其它导入库，直接固定即可。
+REAL_LDFLAGS := -s
+REAL_CORELIB := -lcoredll
+REAL_NETLIB  := -lws2
+
 MAIN_EXE   := $(BUILD)/WinCE-CarLifeHU.exe
 PROBE_EXE  := $(BUILD)/WinCE-NetProbe.exe
 CLIENT_EXE := $(BUILD)/WinCE-CarLifeClient.exe
@@ -131,7 +140,7 @@ MJPEG_OBJS := $(BUILD)/viewer_mjpeg.o $(BUILD)/mjpeg.o $(BUILD)/report.o \
               $(BUILD)/adb_crypto.o $(BUILD)/bdsc_blob.o
 
 $(MJPEG_EXE): $(MJPEG_OBJS)
-	$(CC) $(LDFLAGS) -o $@ $^ $(CORELIB) $(NETLIB)
+	$(CC) $(REAL_LDFLAGS) -o $@ $^ $(REAL_CORELIB) $(REAL_NETLIB)
 
 $(BUILD)/mjpeg.o: src/mjpeg.c src/mjpeg.h | $(BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
