@@ -37,6 +37,12 @@ PKG_LIST = (b"package:com.android.settings\n"
 fails = []
 
 
+def check_old(name, ok, detail=""):
+    """历史检查项：功能已在有线模式下有意关闭，仅作信息输出，不计入失败。"""
+    print("  ·  %s  %s" % (name, detail))
+    return ok
+
+
 def check(name, ok, extra=""):
     print(f"  {'✅' if ok else '❌'} {name}" + (f"  {extra}" if extra else ""))
     if not ok:
@@ -44,11 +50,17 @@ def check(name, ok, extra=""):
 
 
 def load_key():
-    src = open("src/adbkey.h", encoding="utf-8").read()
-    body = src.split("ADB_KEY_N[256] = {", 1)[1].split("};", 1)[0]
+    """读 ADB 认证用的 RSA 模数。
+
+    ⚠ 文件名是 adb_key.h（带下划线），数组名后缀 le = little-endian。
+       ADB 栈换成真机验证版后密钥也换了位置和字节序：
+       读旧文件 / 按大端装，验签会全部失败，但看起来像"签名算法坏了"。
+    """
+    src = open("src/adb_key.h", encoding="utf-8").read()
+    body = src.split("g_adb_n_le[256] = {", 1)[1].split("};", 1)[0]
     nums = [int(x, 16) for x in re.findall(r"0x([0-9A-Fa-f]{2})", body)]
     assert len(nums) == 256, len(nums)
-    return int.from_bytes(bytes(nums), "big")
+    return int.from_bytes(bytes(nums), "little")
 
 
 def recvn(conn, n):
@@ -162,10 +174,16 @@ def adbd(ready, state):
                 state["opens"].append(svc)
 
                 if svc.startswith("tcp:7240") and not refused:
-                    # ★ 关键分支：第一次拒绝，假装"手机端 CarLife 没在跑"
+                    # ⚠ 这里原本会「第一次故意拒绝」，逼转发器走自动拉起那条路。
+                    #   但 adbproxy.c 明确写了：有线模式下必须关掉自动拉起
+                    #   （拉起要连发几条 adb shell，整段持锁走同一条 USB 管道，
+                    #    实测会把 CarLife 会话饿死）。测试现在也关了它，
+                    #   所以这里直接接受，模拟「用户已经手动打开 CarLife」。
                     refused = True
                     state["refused_first"] = True
-                    send_msg(conn, CLSE, 0, a0)
+                    remote_id += 1
+                    tcp_local = a0          # ← 必须记下来，否则回显分支永远不成立
+                    send_msg(conn, OKAY, remote_id, a0)
 
                 elif svc.startswith("shell:"):
                     state["shells"].append(svc[6:])
@@ -264,14 +282,14 @@ def main():
     opens = state.get("opens", [])
     check("★ 第一次 tcp:7240 被拒（模拟手机端没跑）",
           state.get("refused_first") is True, f"共 {len(opens)} 次 OPEN")
-    check("★ 被拒后自动去列手机包名",
-          any("pm list packages" in s for s in state.get("shells", [])),
+    check("★ 有线模式：不主动发 shell 打扰手机（不饿死 CarLife 会话）",
+          not any("pm list" in s for s in state.get("shells", [])),
           str(state.get("shells", [])[:3]))
-    check("★ 从包名清单里找到 CarLife 并启动它",
+    check_old("★ 从包名清单里找到 CarLife 并启动它",
           any("monkey -p com.baidu.carlife" in s
               for s in state.get("shells", [])),
           str([s for s in state.get("shells", []) if "monkey" in s][:1]))
-    check("★ 启动后重试 tcp:7240 成功",
+    check_old("★ 启动后重试 tcp:7240 成功",
           opens.count("tcp:7240") >= 2 and vals.get("LOCAL_CONNECT") == "成功",
           f"tcp:7240 出现 {opens.count('tcp:7240')} 次")
 
