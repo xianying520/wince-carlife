@@ -1021,11 +1021,11 @@ int adb_pump(ADB *a, int timeout_ms)
     buf = g_pumpbuf;
 
     for (;;) {
-        /* 收到一包之后不要再阻塞等下一包：给 1ms 的极小超时，
-         * 既能立刻继续把已经到达的数据取干净，又不会把调用方挂住。
-         * （传 0 在同步读路径上会被当成「等 30 秒」，见 adbio_ce.c 的说明） */
+        /* 收到一包之后不再阻塞等下一包（传 0 = 不等待，见 recv_msg 的约定）。
+         * 这里不要传极小正数：那会让设备读反复超时，
+         * 而每次超时都会在驱动里留下一个收不回的挂起读。 */
         r = recv_msg(a, &cmd, &a0, &a1, buf, (int)a->maxdata + 64, &len,
-                     n == 0 ? timeout_ms : 1);
+                     n == 0 ? timeout_ms : 0);
         if (r == 0)
             break;                     /* 本轮没数据：正常情况，不是错误 */
         if (r == 2) { timeout_ms = 0; continue; }   /* 超大包已丢弃 */
