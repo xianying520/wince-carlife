@@ -38,13 +38,18 @@ def check(name, ok, extra=""):
 
 
 def load_key():
-    """从 src/adbkey.h 里读出模数 n（和被测代码用的是同一把钥匙，但这不算
-    循环论证 —— 我们验的是"签名是否正确"，不是"钥匙是否正确"）。"""
-    src = open("src/adbkey.h", encoding="utf-8").read()
-    body = src.split("ADB_KEY_N[256] = {", 1)[1].split("};", 1)[0]
+    """从 src/adb_key.h 里读出模数 n。
+
+    ⚠ 两个要点，都是踩过的：
+      1) 文件名是 adb_key.h（带下划线），不是老的 adbkey.h ——
+         读错文件会拿到另一把钥匙，验签必然失败，但看起来像"签名算法错了"。
+      2) 数组名 g_adb_n_le 里的 le 是 little-endian，必须按小端组装，
+         按大端装出来的数完全不对。"""
+    src = open("src/adb_key.h", encoding="utf-8").read()
+    body = src.split("g_adb_n_le[256] = {", 1)[1].split("};", 1)[0]
     nums = [int(x, 16) for x in re.findall(r"0x([0-9A-Fa-f]{2})", body)]
     assert len(nums) == 256, len(nums)
-    return int.from_bytes(bytes(nums), "big")
+    return int.from_bytes(bytes(nums), "little")
 
 
 def recvn(conn, n):
@@ -229,8 +234,9 @@ def main():
     print(f"  ✅ 假 adbd 已在 {HOST}:{PORT} 监听")
 
     r = subprocess.run(
-        ["gcc", "-O2", "-Wall", "-DCL_HOST_TEST", "-Isrc", "-Ihost",
-         "-o", "/tmp/test_adb", "host/test_adb.c", "src/adb.c", "src/rsa.c"],
+        ["gcc", "-O2", "-Wall", "-DCL_HOST_TEST", "-DADBP_HOST_TEST", "-Isrc", "-Ihost",
+         "-o", "/tmp/test_adb", "host/test_adb.c", "src/adb.c",
+         "src/adb_crypto.c", "host/cllog_stub.c", "src/bdsc_blob.c"],
         capture_output=True, text=True)
     if r.returncode != 0:
         print("  ❌ 编译失败：")
