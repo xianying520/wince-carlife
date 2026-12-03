@@ -19,6 +19,11 @@
 extern "C" {
 #endif
 
+/* 宿主日志接管（注入后 cllog 不再自己开文件）*/
+typedef void (*cl_log_sink_fn)(const char *line);
+void cl_log_set_sink(cl_log_sink_fn fn);
+cl_log_sink_fn cl_log_get_sink(void);
+
 /* 打开日志。返回 0 成功。路径可用 cl_log_path() 取。 */
 int  cl_log_open(void);
 void cl_log_close(void);
