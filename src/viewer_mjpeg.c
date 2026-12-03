@@ -59,7 +59,10 @@ static WCHAR     g_status[128] = L"Starting ...";
 static SYSINFO   g_sys;
 static int       g_connected = 0;
 static int       g_have_frame = 0;
-static WCHAR     g_reason[192] = L"";      /* ADB 失败原因，直接显示在屏幕上 */
+static WCHAR     g_reason[192] = L"";
+#define BTN_EXIT_W 76
+#define BTN_EXIT_H 30
+static int       g_hitExit = 0;      /* ADB 失败原因，直接显示在屏幕上 */
 
 static int       g_fps = 0, g_fpsCount = 0;
 static DWORD     g_fpsTick = 0;
@@ -101,6 +104,25 @@ static void set_step(int i, int st)
  * 文字一律 ASCII：车机的 SYSTEM_FONT 不一定含中文，会显示成方块。
  */
 
+/* 字体：coredll 没有 CreateFontW，只有 CreateFontIndirectW（ui.c 里链接期实锤）。
+ * 做大一点，车机屏小，默认 SYSTEM_FONT 印出来又小又糊。 */
+static HFONT mkfont(int px, int weight)
+{
+    LOGFONTW lf;
+    HFONT f;
+    memset(&lf, 0, sizeof(lf));
+    lf.lfHeight = -px;
+    lf.lfWeight = weight;
+    lf.lfCharSet = DEFAULT_CHARSET;
+    lf.lfOutPrecision = OUT_DEFAULT_PRECIS;
+    lf.lfClipPrecision = CLIP_DEFAULT_PRECIS;
+    lf.lfQuality = DEFAULT_QUALITY;
+    lf.lfPitchAndFamily = DEFAULT_PITCH | FF_DONTCARE;
+    f = CreateFontIndirectW(&lf);
+    if (!f) f = (HFONT)GetStockObject(SYSTEM_FONT);
+    return f;
+}
+
 static void fill_rect(HDC dc, int x, int y, int w, int h, COLORREF col)
 {
     RECT r;
@@ -141,9 +163,17 @@ static void paint_connect(HDC dc, const RECT *rc)
     int i;
     WCHAR buf[128];
 
+    HFONT fnt = mkfont(17, FW_NORMAL);
+    HFONT old = (HFONT)SelectObject(dc, fnt);
+
     fill_rect(dc, 0, 0, w, h, C_BG);
 
     fill_rect(dc, 0, 0, w, 3, g_connected ? C_ACCENT2 : C_ACCENT);
+
+    /* 退出按钮：触摸屏上要够大，30px 高、76px 宽 */
+    fill_rect(dc, w - BTN_EXIT_W - 8, 8, BTN_EXIT_W, BTN_EXIT_H, C_PANEL);
+    fill_rect(dc, w - BTN_EXIT_W - 8, 8, BTN_EXIT_W, 2, C_ERR);
+    draw_text_xy(dc, w - BTN_EXIT_W + 6, 14, L"EXIT", C_TEXT);
     draw_text_xy(dc, 16, 12, L"CarMode Lite", C_TEXT);
     if (g_sys.width > 0) {
         wsprintfW(buf, L"%d x %d  %d bpp", g_sys.width, g_sys.height, g_sys.bpp);
@@ -182,19 +212,32 @@ static void paint_connect(HDC dc, const RECT *rc)
     }
 
     draw_text_xy(dc, 20, h - 28, L"Plug USB cable between head unit and phone", C_DIM);
+
+    SelectObject(dc, old);
+    DeleteObject(fnt);
 }
 
 static void paint_video(HDC dc, const RECT *rc)
 {
     WCHAR buf[96];
 
+    HFONT fnt = mkfont(14, FW_NORMAL);
+    HFONT old = (HFONT)SelectObject(dc, fnt);
+
     fill_rect(dc, 0, 0, rc->right, rc->bottom, RGB(0, 0, 0));
     disp_paint(&g_disp, dc, rc);
 
-    fill_rect(dc, 0, 0, rc->right, 20, RGB(0, 0, 0));
+    fill_rect(dc, 0, 0, rc->right, 22, RGB(0, 0, 0));
     wsprintfW(buf, L"%d fps  %d frames  %dx%d",
               g_fps, g_frames, g_disp.sw, g_disp.sh);
-    draw_text_xy(dc, 8, 2, buf, C_ACCENT);
+    draw_text_xy(dc, 8, 3, buf, C_ACCENT);
+
+    /* 画面页也要能退出：右上角浅一点，不挡内容 */
+    fill_rect(dc, rc->right - BTN_EXIT_W - 8, 2, BTN_EXIT_W, 18, RGB(28, 34, 44));
+    draw_text_xy(dc, rc->right - BTN_EXIT_W + 8, 3, L"EXIT", C_DIM);
+
+    SelectObject(dc, old);
+    DeleteObject(fnt);
 }
 
 /* ---------------------------------------------------------------- 触摸回传 */
@@ -390,10 +433,14 @@ static DWORD WINAPI worker(LPVOID param)
         }
         set_step(1, 3);
         {
-            /* 原因同时上屏：用户能直接看到卡在哪，不用等日志 */
-            MultiByteToWideChar(CP_ACP, 0, reason[0] ? reason : "waiting for phone",
-                                -1, g_reason, 190);
-            g_reason[191] = 0;
+            /* ⚠ 屏幕只放英文：adbproxy.c / adbio_ce.c 里的 reason 是中文，
+             *   而车机的 SYSTEM_FONT 没有中文字形，直接显示就是一屏乱码。
+             *   原文仍然完整写进日志（日志是文本文件，不受字体影响）。 */
+            switch (rc) {
+            case -3: wcscpy(g_reason, L"ADB device not found - check USB cable"); break;
+            case -4: wcscpy(g_reason, L"ADB authorize failed - check phone prompt"); break;
+            default: wsprintfW(g_reason, L"ADB not ready (code %d)", rc); break;
+            }
             if (g_hwnd) InvalidateRect(g_hwnd, 0, FALSE);
         }
         Sleep(1500);
@@ -528,8 +575,19 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case WM_LBUTTONDOWN:
         {
             RECT rc;
+            int mx = LOWORD(lp), my = HIWORD(lp);
             GetClientRect(h, &rc);
-            handle_touch(rc.right, rc.bottom, LOWORD(lp), HIWORD(lp), "down");
+
+            /* 先判退出按钮，再往下传触摸。
+             * 顺序不能反：否则点按钮会被当成画面触摸发给手机。 */
+            if (mx >= rc.right - BTN_EXIT_W - 8 && mx <= rc.right - 8 &&
+                my >= 2 && my <= (g_have_frame ? 24 : 44)) {
+                g_quit = 1;
+                DestroyWindow(h);
+                return 0;
+            }
+
+            handle_touch(rc.right, rc.bottom, mx, my, "down");
         }
         return 0;
 
