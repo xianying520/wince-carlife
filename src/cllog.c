@@ -174,12 +174,59 @@ static int put_hex(char *o, int cap, int p, unsigned long v, int upper)
  *   所以这里改成手写最小格式化（%s %d %u %x %X，够本项目用），
  *   整个日志路径就只剩：手写拼串 + GetTickCount + 临界区 + WriteFile + Flush。
  *   这几个函数在你这台车机上都已实测通过。 */
+/* ---- 桥接到宿主日志 -------------------------------------------------------
+   本项目已在 main_wince.c 里有一套日志（带队列、落盘、屏幕面板）。
+   搬过来的 adb/adbproxy 用的是 cllog，两套并存会各写各的文件、难以对齐。
+   这里加一个钩子：宿主调用 cl_log_set_sink() 注入自己的写日志函数后，
+   cllog 就把每行转给宿主，不再自己开文件。 */
+static cl_log_sink_fn g_sink = 0;
+
+void cl_log_set_sink(cl_log_sink_fn fn)
+{
+    g_sink = fn;
+}
+
+cl_log_sink_fn cl_log_get_sink(void)
+{
+    return g_sink;
+}
+
 void cl_log(const char *fmt, ...)
 {
     char line[640];
     va_list ap;
     unsigned long ms, f;
     int p = 0, i;
+
+    /* 宿主注入了 sink：把整行交给它（不自己开文件、不加自己的时间戳，
+       宿主那边已经有时间戳了）*/
+    if (g_sink) {
+        char raw[600];
+        int rp = 0, ri;
+        va_start(ap, fmt);
+        for (ri = 0; fmt[ri] && rp < (int)sizeof(raw) - 8; ri++) {
+            if (fmt[ri] != '%') { raw[rp++] = fmt[ri]; continue; }
+            ri++;
+            switch (fmt[ri]) {
+            case 's': rp = put_str(raw, (int)sizeof(raw), rp, va_arg(ap, const char *)); break;
+            case 'd': rp = put_long(raw, (int)sizeof(raw), rp, (long)va_arg(ap, int)); break;
+            case 'u': rp = put_ulong(raw, (int)sizeof(raw), rp, (unsigned long)va_arg(ap, unsigned int)); break;
+            case 'x': rp = put_hex(raw, (int)sizeof(raw), rp, va_arg(ap, unsigned long), 0); break;
+            case 'X': rp = put_hex(raw, (int)sizeof(raw), rp, va_arg(ap, unsigned long), 1); break;
+            case 'l':
+                ri++;
+                if (fmt[ri] == 'u') rp = put_ulong(raw, (int)sizeof(raw), rp, va_arg(ap, unsigned long));
+                else if (fmt[ri] == 'd') rp = put_long(raw, (int)sizeof(raw), rp, (long)va_arg(ap, long));
+                break;
+            case '%': raw[rp++] = '%'; break;
+            default: rp = put_str(raw, (int)sizeof(raw), rp, "?"); break;
+            }
+        }
+        va_end(ap);
+        raw[rp] = 0;
+        g_sink(raw);
+        return;
+    }
 
     if (g_h == INVALID_HANDLE_VALUE) return;
 
@@ -341,29 +388,24 @@ const char *cl_log_dir(void)  { return g_dirA; }
 
 int cl_log_open(void)
 {
-    /* ⚠ 顺序：【exe 自己所在的目录排第一】。
+    /* ⚠ 顺序很关键：【车机内部存储优先，U 盘放最后】。
      *
-     *   为什么改成这样（这是用户现场提出来的，很合理）：
-     *     程序是从 U 盘跑的，日志却落在车机内部存储 ——
-     *     用户想拿日志，得先退出程序、再到车机里翻文件夹找 iNAND，
-     *     一不留神还找不到。日志跟程序【放一起】，拷 U 盘时顺手就带走了。
+     *   实锤：程序放在 U 盘上跑、日志也写 U 盘，结果第 4 次 WriteFile
+     *   就卡死/崩掉了（日志永远只有 3 行），而当时它跑在主线程上，
+     *   于是整个程序跟着卡死 —— 窗口建出来了却一次都没画过，
+     *   用户看到的就是「点了完全没反应」。
      *
-     *   这里要交代清楚历史包袱，免得以后有人又把它改回去：
-     *     早期确实出过「程序放 U 盘、日志也写 U 盘，第 4 次 WriteFile 就卡死，
-     *     日志永远只有 3 行」的实锤。但那次的真因【不是 U 盘本身】，
-     *     而是当时日志写在【主线程】上 —— 写盘一卡，窗口就永远建不出来。
-     *     这个根因早就修掉了：现在日志完全跑在后台线程里，主线程一个字节都不碰文件。
-     *     再加上写之前会先用 dir_writable() 真写一个探针文件确认可写，
-     *     所以把 exe 目录放第一是安全的。
+     *   老 WinCE 的 U 盘驱动在写入上本来就脆弱，加上「从同一个盘读程序、
+     *   又往同一个盘写日志」这种用法，出问题的概率更高。
+     *   内部存储（iNAND）是车机自己的主存储，驱动成熟得多。
      *
-     *   列在后面的都是【兜底】：exe 目录万一不可写（比如被放进了只读区），
-     *   就依次退到内部存储、根目录、\Windows。 */
+     *   空串 = exe 自己所在目录（也就是 U 盘），放到最后兜底。 */
     static const WCHAR *cand[] = {
-        L"",                 /* 空串 = exe 自己所在目录 —— 首选 */
         L"\\iNAND",
         L"\\Residentflash2",
         L"\\SDMEM",
         L"\\",
+        L"",                 /* 空串 = exe 目录（U 盘），兜底 */
         L"\\Windows"
     };
     WCHAR mod[MAX_PATH];
@@ -430,7 +472,7 @@ int cl_log_open(void)
             int  p2 = 0, k;
             static const char *const h1 =
                 "================================================\r\n"
-                " XianyCar+互联 · 运行日志\r\n"
+                " CarLife 车机端 · 运行日志\r\n"
                 " 日志文件: ";
             static const char *const h2 =
                 "\r\n"
