@@ -547,8 +547,18 @@ static int ce_read(void *ctx, unsigned char *buf, int len, int timeout_ms)
          *
          *   真正的解法在上层：adbproxy 用「宽限期 + 尽量一次读干净」控制节奏，
          *   保证不会无谓地进到阻塞读里。只要手机在推流，一次读会立刻返回。 */
+        /* ⚠ 这里【不能】给 30 秒。
+         *
+         *   adbproxy 的主循环是「先 flush 待发数据 → 再读设备」的顺序结构。
+         *   一旦这次读被驱动按住不放，整个循环就停在那儿：
+         *   后面收到的数据既进不了本地 socket，也更新不了统计。
+         *   实机现象就是「手机在推、车机没画面、拔线才吐出一帧」——
+         *   拔线让读返回，循环转起来，积压的那一帧才被写出去。
+         *
+         *   200ms 足够让「有数据时一次读干净」，又保证没数据时循环
+         *   能按时转回来做别的（flush / accept / 统计）。 */
         int rr = dev_read_bounded(g_h, buf, len,
-                                  (timeout_ms > 0) ? (DWORD)timeout_ms : 30000u,
+                                  (timeout_ms > 0) ? (DWORD)timeout_ms : 200u,
                                   &got);
         if (rr < 0) {
             g_last_err = GetLastError();
