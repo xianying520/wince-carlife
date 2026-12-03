@@ -539,15 +539,16 @@ static int ce_read(void *ctx, unsigned char *buf, int len, int timeout_ms)
          *
          * 上层 read_full 会循环调用，所以这里一次尽量多读一点即可。 */
         DWORD got = 0;
-        /* ⚠ 0 不能翻译成 30 秒。
-         *   上层的约定是：timeout_ms > 0 = 最多等这么久；
-         *                   timeout_ms = 0 = 「现在没数据就返回」。
-         *   原来写成 30000，等于每次读都可能被驱动按住半分钟。
-         *   MJPEG 下行就是这么被卡死的：手机一直在推帧，
-         *   车机这边一次读却挂住 30 秒，转发器统计一直是「下行 0 字节」。
-         *   同步路径没法表达「完全不等待」，给一个很小的值等效实现。 */
+        /* 传 0 时按 30 秒算 —— 这是参考实现在真机上验证过的值，别再改小。
+         *
+         *   曾经为了「不让读卡住」把它改成 2ms，结果更糟：
+         *   这个驱动读超时返回后，内部那个挂起的读【还在】（CancelIo 不可用），
+         *   下一次读就被它挡在门外。超时越短，挂起的读堆得越多，越读不到数据。
+         *
+         *   真正的解法在上层：adbproxy 用「宽限期 + 尽量一次读干净」控制节奏，
+         *   保证不会无谓地进到阻塞读里。只要手机在推流，一次读会立刻返回。 */
         int rr = dev_read_bounded(g_h, buf, len,
-                                  (timeout_ms > 0) ? (DWORD)timeout_ms : 2u,
+                                  (timeout_ms > 0) ? (DWORD)timeout_ms : 30000u,
                                   &got);
         if (rr < 0) {
             g_last_err = GetLastError();
