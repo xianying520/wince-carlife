@@ -108,6 +108,17 @@ int main(int argc, char **argv)
     io.ctx   = &g_devfd;
 
     memset(lports, 0, sizeof(lports));
+    /* ⚠ 关掉「通道被拒 → 去手机里拉起 App」这条兜底。
+     *
+     *   adbproxy.c 里的注释写得很清楚：有线模式下必须关掉它。
+     *   拉起要连发好几条 adb shell（getprop / pm list packages），
+     *   而这些命令整段持着 ADB 锁、走同一条 USB 管道，
+     *   实测一次就把 CarLife 会话饿死了。
+     *
+     *   本测试模拟的正是有线场景，所以这里关掉；
+     *   原来没关，测试会去等一段注定失败的拉起流程，
+     *   后面的「数据送达 / 回显 / 字节数」几项跟着一起挂。 */
+    adbp_set_auto_launch(0);
     r = adbp_start_with_io(io, svc, 3, lports, reason, (int)sizeof(reason));
     printf("ADBP_START=%d\n", r);
     if (r != 0) {
