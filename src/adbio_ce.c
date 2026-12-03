@@ -539,8 +539,15 @@ static int ce_read(void *ctx, unsigned char *buf, int len, int timeout_ms)
          *
          * 上层 read_full 会循环调用，所以这里一次尽量多读一点即可。 */
         DWORD got = 0;
+        /* ⚠ 0 不能翻译成 30 秒。
+         *   上层的约定是：timeout_ms > 0 = 最多等这么久；
+         *                   timeout_ms = 0 = 「现在没数据就返回」。
+         *   原来写成 30000，等于每次读都可能被驱动按住半分钟。
+         *   MJPEG 下行就是这么被卡死的：手机一直在推帧，
+         *   车机这边一次读却挂住 30 秒，转发器统计一直是「下行 0 字节」。
+         *   同步路径没法表达「完全不等待」，给一个很小的值等效实现。 */
         int rr = dev_read_bounded(g_h, buf, len,
-                                  (timeout_ms > 0) ? (DWORD)timeout_ms : 30000u,
+                                  (timeout_ms > 0) ? (DWORD)timeout_ms : 2u,
                                   &got);
         if (rr < 0) {
             g_last_err = GetLastError();
