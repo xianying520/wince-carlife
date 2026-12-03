@@ -3,9 +3,73 @@
 #include "cllog.h"
 
 #include <string.h>
+
 #include <stdio.h>
 
-static HANDLE g_h = INVALID_HANDLE_VALUE;
+/* ⚠ 重叠 I/O 这三个 API 在 WinCE 6 的 coredll 里都有，但不同版本的
+ *   mingw32ce 头文件声明不全（GCC14 下漏声明会直接报错，不是警告）。
+ *   按原样补一份声明：与 SDK 里的原型逐字一致，重复声明在 C 里是合法的。 */
+/* 本机 tcc 语法检查用的桩头（tools/hostinc）里没有 OVERLAPPED，
+   那里整段重叠 I/O 代码都不参与编译；真机交叉编译才会走到。 */
+#ifndef CL_WINDEF_STUB_H
+#define CL_HAVE_OVERLAPPED 1
+#ifndef FILE_FLAG_OVERLAPPED
+#define FILE_FLAG_OVERLAPPED 0x40000000
+#endif
+/* ⚠ CancelIo / GetOverlappedResult 在 cegcc 的 WinCE 导入库里【没有】——
+ *   静态引用会直接链接失败（实测：undefined reference to `CancelIo'）。
+ *   所以：
+ *     · CancelIo 改成运行时从 coredll 里取（取不到就退化成"不撤销"）
+ *     · 传输字节数直接读 OVERLAPPED.InternalHigh，不调 GetOverlappedResult */
+typedef BOOL (WINAPI *PFN_CANCELIO)(HANDLE);
+
+static PFN_CANCELIO get_cancelio(void)
+{
+    static PFN_CANCELIO fn;
+    static int tried;
+    if (!tried) {
+        HMODULE m;
+        tried = 1;
+        m = GetModuleHandleW(L"coredll.dll");
+        if (m) fn = (PFN_CANCELIO)GetProcAddress(m, L"CancelIo");
+    }
+    return fn;
+}
+#endif
+
+static HANDLE g_h  = INVALID_HANDLE_VALUE;   /* 读用（也是默认写用）*/
+/* ★ 写专用句柄。
+ *
+ *   这台机的 adb 驱动是【半双工】的：一个线程阻塞在 ReadFile 里时，
+ *   另一个线程的 WriteFile 拿不到通道。现场日志对得死死的：
+ *       33.579 [转发] 正在为 tcp:7240 打开 ADB 通道 ...
+ *       （之后 35 秒一个字都没有，连"结果 id=" 都没打出来）
+ *   也就是那条 OPEN 的写调用一直卡在驱动里没返回。
+ *
+ *   如果驱动允许对同一个设备再开一个句柄，就让【读用一个、写用一个】，
+ *   两个方向各走各的句柄，半双工的限制就绕开了。
+ *   能不能开得成，打开时打日志说明（开不成就是单实例驱动）。 */
+static HANDLE g_hw = INVALID_HANDLE_VALUE;
+
+/* ★ 设备是不是以「重叠 I/O」方式打开的。
+ *
+ *   为什么非试这个不可：这台驱动是严格半双工的 —— 只要有一次 ReadFile
+ *   在飞行中，第二个线程的 WriteFile 就永远拿不到通道（现场已两次证实：
+ *   一次是 CNXN 写失败，一次是 OPEN 的 24 字节写卡死）。
+ *   而普通的 ReadFile 是【无超时阻塞】的，读线程一进去就出不来，
+ *   写永远等不到机会。
+ *
+ *   重叠 I/O 能解：ReadFile 只把请求挂上去立刻返回 ERROR_IO_PENDING，
+ *   我们等一个事件，超时就 CancelIo 把读撤回来 —— 读就不再是"永久占坑"。
+ *   驱动不支持的话 CreateFile 会失败，我们退回原来的同步方式。 */
+static int g_ov;        /* 1 = 重叠打开成功 */
+/* 1 = 有一层读正挂在驱动里（重叠挂起中）。
+ * 写之前先把它撤回来 —— 现场铁证：读线程一起，24 字节的 OPEN 写就再也不返回。 */
+static volatile LONG g_read_pending;
+/* 1 = 有线程要写，读线程必须先让路（见 ce_write 里的说明）。 */
+static volatile LONG g_write_wanted;
+static HANDLE g_rdev;   /* 读用的重叠事件（懒创建）*/
+
 static WCHAR  g_name[64];
 
 /* ── 诊断计数 ──
@@ -69,7 +133,8 @@ static volatile int      g_close_on_exit;
 static volatile int      g_opened_fresh;
 /* 读线程侧的诊断计数：只有它能回答「设备到底在吐什么」 */
 static unsigned long     g_rbytes;         /* 读线程累计读到的字节 */
-static unsigned long     g_rreads;         /* 读线程 ReadFile 成功返回的次数 */
+static unsigned long     g_rreads;
+static int               g_rburst;      /* 连读次数（用于限速）*/         /* 读线程 ReadFile 成功返回的次数 */
 static unsigned long     g_rmax;           /* 单次读到的最大字节数 */
 static HANDLE            g_rthr;
 static DWORD             g_rtid;
@@ -167,6 +232,69 @@ static void ring_put(const unsigned char *d, int n)
 
 /* 读线程：唯一碰设备做读的地方。
  * 它【只】做「读 → 放进环形缓冲」，不碰 ADB 锁、不做任何协议解析。 */
+/* 有界读：最多等 timeout_ms。
+ * 返回 1 = 读到（*got 为字节数，可能为 0）；0 = 超时没数据；-1 = 出错。 */
+static int dev_read_bounded(HANDLE h, unsigned char *buf, int len,
+                            DWORD timeout_ms, DWORD *got_out)
+{
+    DWORD got = 0;
+
+    *got_out = 0;
+    if (h == INVALID_HANDLE_VALUE) return -1;
+
+#ifndef CL_HAVE_OVERLAPPED
+    (void)timeout_ms;
+    if (!ReadFile(h, buf, (DWORD)len, &got, NULL)) return -1;
+    *got_out = got;
+    return 1;
+#else
+    if (!g_ov) {
+        if (!ReadFile(h, buf, (DWORD)len, &got, NULL)) return -1;
+        *got_out = got;
+        return 1;
+    }
+
+    {
+        OVERLAPPED ov;
+        BOOL ok;
+        DWORD wr, e;
+
+        if (g_rdev == NULL) g_rdev = CreateEventW(NULL, TRUE, FALSE, NULL);
+        if (g_rdev == NULL) return -1;
+
+        memset(&ov, 0, sizeof(ov));
+        ov.hEvent = g_rdev;
+        ResetEvent(g_rdev);
+
+        /* 写优先：有写在等，就先别抢管道 */
+        while (InterlockedCompareExchange(&g_write_wanted, 1, 1) && !g_rstop)
+            Sleep(2);
+
+        InterlockedExchange(&g_read_pending, 1);
+        ok = ReadFile(h, buf, (DWORD)len, &got, &ov);
+        if (!ok) {
+            e = GetLastError();
+            if (e != ERROR_IO_PENDING) {
+                InterlockedExchange(&g_read_pending, 0);
+                return -1;                             /* 驱动不认重叠，直接报错 */
+            }
+            wr = WaitForSingleObject(g_rdev, timeout_ms);
+            if (wr == WAIT_TIMEOUT) {
+                PFN_CANCELIO fn = get_cancelio();
+                if (fn) fn(h);                          /* 把这次读撤回来，让写有机会 */
+                InterlockedExchange(&g_read_pending, 0);
+                return 0;
+            }
+            got = (DWORD)ov.InternalHigh;                /* 重叠完成：字节数在这里 */
+        }
+        InterlockedExchange(&g_read_pending, 0);
+        if (got > (DWORD)len) got = (DWORD)len;
+        *got_out = got;
+        return 1;
+    }
+#endif
+}
+
 static DWORD WINAPI reader_thread(LPVOID p)
 {
     unsigned char tmp[4096];
@@ -178,8 +306,9 @@ static DWORD WINAPI reader_thread(LPVOID p)
 
     while (!g_rstop && h != INVALID_HANDLE_VALUE) {
         DWORD got = 0;
+        int rr = dev_read_bounded(h, tmp, (int)sizeof(tmp), 100, &got);
 
-        if (ReadFile(h, tmp, (DWORD)sizeof(tmp), &got, NULL)) {
+        if (rr > 0) {
             /* 防御一下：驱动万一回了个离谱的字节数，别把栈读穿 */
             if (got > (DWORD)sizeof(tmp))
                 got = (DWORD)sizeof(tmp);
@@ -189,9 +318,28 @@ static DWORD WINAPI reader_thread(LPVOID p)
                 if ((unsigned long)got > g_rmax)
                     g_rmax = (unsigned long)got;
                 ring_put(tmp, (int)got);
+
+                /* ★★ 必须限速，否则会把整台车机拖死。
+                 *
+                 *   现场日志（2026-11-06）：
+                 *      读线程:读次数:239084 读到字节:979284144 丢弃:238955
+                 *   11 秒内读了 979 MB —— 239084 次 × 4096 字节。
+                 *   也就是说驱动进入了「无限吐垃圾」的状态，读线程满速空转，
+                 *   把 CPU 和内存带宽全占掉。车机上表现为整个界面卡死，
+                 *   而日志里只看到一串疯狂增长的计数。
+                 *
+                 *   正常 ADB 流量远到不了这个量级（视频 768x432 每秒也就
+                 *   几十 KB）。所以每读一批就主动让出一点时间：
+                 *   既不会拖慢正常传输，又能保证垃圾数据不会把机器打死。 */
+                if (++g_rburst >= 32) {
+                    g_rburst = 0;
+                    Sleep(2);            /* 32 次读（~128KB）让出 2ms */
+                }
             } else {
                 Sleep(5);            /* 驱动是「非阻塞」的话走这里，别空转 */
             }
+        } else if (rr == 0) {
+            /* 超时没数据：说明刚才那次读已经撤回来了，写现在有机会插进来 */
         } else {
             DWORD e = GetLastError();
             g_last_err = e;
@@ -265,6 +413,29 @@ int adbio_ce_was_fresh(void)
  *   （只有 lstrcmpW / lstrcmpiW）。虽然本次链接通过了，但一旦真机上缺这个
  *   导出，程序会「一点就闪退」—— 这种代价太大，不值得为省一个循环去赌。
  *   手写 8 行的循环，行为完全确定。 */
+/* ══ 安全写入 reason 缓冲（不依赖 sprintf 的边界检查）══
+ *
+ * ★ 为什么必须改：原来这里是
+ *       sprintf(reason, "已打开 ADB 设备 %ls", g_cands[i]);
+ *   完全没有看 reason_cap。当前调用方给的是 256 字节、设备名也短，
+ *   所以暂时不会出事；但只要将来有人传一个小缓冲（比如 32 字节），
+ *   这里就直接把栈写穿 —— 在车机上表现为「一开程序就崩」或随机重启，
+ *   而崩溃点和真正的错误位置毫不相干，极难查。
+ *
+ *   手写版本：只往 cap-1 处为止写，绝不越界。 */
+static void put_reason_str(char *out, int cap, const char *pre, const WCHAR *w)
+{
+    int p = 0, k;
+    if (!out || cap <= 0) return;
+    if (pre) {
+        for (k = 0; pre[k] && p < cap - 1; k++) out[p++] = pre[k];
+    }
+    if (w) {
+        for (k = 0; w[k] && p < cap - 1; k++) out[p++] = (char)(w[k] & 0x7F);
+    }
+    out[p] = 0;
+}
+
 static void w_copy(WCHAR *dst, const WCHAR *src, int cap)
 {
     int i;
@@ -332,6 +503,56 @@ static int ce_read(void *ctx, unsigned char *buf, int len, int timeout_ms)
     if (len <= 0)
         return 0;
 
+    /* ══ 关键：读线程没启动时，直接用阻塞 ReadFile ══
+     *
+     * ★★ 为什么必须这样（2026-11-06 实测）：
+     *
+     *   这台车机的 ADB 驱动【不能同时读写同一个句柄】。
+     *   读线程一直阻塞在 ReadFile 里，WriteFile 就拿不到通道 ——
+     *   现场日志：
+     *       [#00010] ADB 设备已打开
+     *       [#00011] CNXN 写设备失败        ← 39 秒后才失败
+     *       [#00012] 读线程:读次数:152737 读到字节:625610752
+     *   CNXN 根本没发出去，手机自然没收到认证请求，所以【永远不弹窗】。
+     *   这和用户撤不撤销 USB 调试授权毫无关系。
+     *
+     *   探针（probe_v14.c）能通，就是因为它【不并发】：
+     *   先阻塞写完 CNXN，再阻塞读应答，全程只有一个方向在动。
+     *
+     *   所以策略改成：
+     *     · 握手阶段（读线程没起）→ 直接用阻塞 ReadFile，和探针一样
+     *     · 连接建立后（调 adbio_ce_reader_enable）→ 才起读线程收视频流
+     */
+    if (!g_rthr) {
+        /* ══ 完全按探针的 dev_read_full 来 ══
+         *
+         * 探针（能通）的写法：
+         *     while (got < n) {
+         *         if (!ReadFile(g_dev, b + got, n - got, &r, NULL)) return -1;
+         *         if (r == 0) return -1;
+         *         got += r;
+         *     }
+         * 就是纯阻塞读，没有任何超时/轮询/缓冲。
+         *
+         * 上层 read_full 会循环调用，所以这里一次尽量多读一点即可。 */
+        DWORD got = 0;
+        int rr = dev_read_bounded(g_h, buf, len,
+                                  (timeout_ms > 0) ? (DWORD)timeout_ms : 30000u,
+                                  &got);
+        if (rr < 0) {
+            g_last_err = GetLastError();
+            g_err_read++;
+            if (err_is_fatal(g_last_err)) g_fatal = 1;
+            return -1;
+        }
+        if (rr == 0) return 0;              /* 超时：没数据 */
+        if (got == 0) return 0;             /* 没数据（阻塞驱动下基本不会） */
+        if (got > (DWORD)len) got = (DWORD)len;
+        g_in_bytes += got;
+        g_rreads++;
+        return (int)got;
+    }
+
     t0 = GetTickCount();
 
     for (;;) {
@@ -370,40 +591,115 @@ static int ce_read(void *ctx, unsigned char *buf, int len, int timeout_ms)
     }
 }
 
+/* ══ 写：完全按探针的方式（probe_v14.c 的 dev_write_all）══
+ *
+ * ★★ 这是「探针能通、主程序不通」的核心差异之一。
+ *
+ *   探针的写法（能通）：
+ *       int sent = 0;
+ *       while (sent < n) {
+ *           if (!WriteFile(g_dev, b + sent, n - sent, &w, NULL)) break;
+ *           if (w == 0) break;
+ *           sent += w;
+ *       }
+ *       return (sent == n) ? 0 : -1;
+ *   特点：没有重试上限、没有 Sleep、纯轮询到写完为止。
+ *
+ *   我之前的写法：最多重试 20 次、每次失败 Sleep(5)、单次失败直接 return -1。
+ *   在「读线程占着通道」的情况下，这个上限一到就彻底失败。
+ *
+ *   现在改成和探针一模一样：一直写，直到写完或者真的写不动。 */
 static int ce_write(void *ctx, const unsigned char *buf, int len)
 {
-    DWORD put = 0;
-    int   tries = 0;
+    int sent = 0;
+    int idle = 0;
+    DWORD t0;
+    static int g_wr_slow;
     (void)ctx;
 
-    if (g_h == INVALID_HANDLE_VALUE)
+    if (g_h == INVALID_HANDLE_VALUE && g_hw == INVALID_HANDLE_VALUE)
         return -1;
+    if (len <= 0)
+        return 0;
 
-    /* ⚠ WriteFile 会「成功但写 0 字节」——
-     *   现场日志里那句「写失败 0 次」却每次秒退 -1 就是这个：
-     *   驱动内部的发送缓冲满了，它不报错，只是不接收。
-     *   以前一次不成就当失败返回 -1，于是上层看到的是一连串莫名其妙的失败。
-     *   现在给它一点时间，最多重试 20 次（≈100 毫秒），并把「0 字节」单独计数。 */
-    for (tries = 0; tries < 20; tries++) {
-        put = 0;
-        if (!WriteFile(g_h, (LPVOID)buf, (DWORD)len, &put, NULL)) {
+    t0 = GetTickCount();
+    /* ★★ 写之前先把「正在等的那次读」撤回来。
+     *   实测：读线程一接管设备，24 字节的 OPEN 写就再也不返回（卡了 100 秒）。
+     *   驱动是管道级串行的 —— 它不认"两个方向同时进行"，
+     *   所以我们自己让路：把读取消掉，腾出通道写，写完再让读线程继续。 */
+#ifdef CL_HAVE_OVERLAPPED
+    InterlockedExchange(&g_write_wanted, 1);
+    if (g_ov && InterlockedCompareExchange(&g_read_pending, 1, 1)) {
+        PFN_CANCELIO fn = get_cancelio();
+        static int logged;
+        if (fn) {
+            fn(g_h);
+            if (!logged) { logged = 1; cl_log("ADB: 写前撤销读（CancelIo 可用）"); }
+            Sleep(3);
+        } else if (!logged) {
+            logged = 1;
+            cl_log("ADB: CancelIo 取不到 —— 写只能等读自然返回（这台驱动上会卡死）");
+        }
+    }
+#endif
+
+    while (sent < len) {
+        DWORD w = 0;
+        HANDLE wh = (g_hw != INVALID_HANDLE_VALUE) ? g_hw : g_h;
+        if (wh == INVALID_HANDLE_VALUE) return -1;
+
+        {   /* 关键诊断：写之前先打一行。
+             * 如果日志停在这行、没有后面的"写返回"，就是 WriteFile 卡在驱动里 —— 
+             * 这是半双工驱动最典型的样子，之前一直只能靠推断。 */
+            static int nwlog;
+            if (nwlog < 24) { nwlog++; cl_log("ADB: 即将 WriteFile %d 字节（句柄=%s）",
+                                              len - sent, (wh == g_hw) ? "写专用" : "读句柄"); }
+        }
+        if (!WriteFile(wh, (LPVOID)(buf + sent), (DWORD)(len - sent), &w, NULL)) {
             DWORD e = GetLastError();
             g_last_err = e;
             g_err_write++;
-            if (err_is_fatal(e))
-                g_fatal = 1;
-            return -1;
-        }
-        if (put > 0) {
-            g_out_bytes += put;
-            return (int)put;
-        }
-        g_wr_zero++;                       /* 写进去了 0 字节，等一等再来 */
-        if (len > 0)
+            if (err_is_fatal(e)) { g_fatal = 1; break; }
+            /* 非致命：驱动暂时收不下，歇一下再试（不放弃）*/
+            if (++idle > 200) break;        /* 约 1 秒还没进展才算真失败 */
             Sleep(5);
+            continue;
+        }
+        if (w == 0) {
+            g_wr_zero++;
+            if (++idle > 200) break;
+            Sleep(5);
+            continue;
+        }
+        {   /* 写返回了：打出来做对照（只打几次，避免刷屏）*/
+            static int nwret;
+            if (nwret < 24) { nwret++; cl_log("ADB: WriteFile 返回 w=%lu", (unsigned long)w); }
+        }
+        sent += (int)w;
+        idle = 0;                           /* 有进展，重新计 */
+        g_out_bytes += w;
     }
-    g_err_write++;
-    return -1;
+    /* ★ 写耗时诊断。
+     *
+     * 这台机的驱动是【半双工】的：一个线程阻塞在 ReadFile 里时，
+     * 另一个线程的 WriteFile 可能一直拿不到通道（433671e 就是栽在这上面）。
+     * 握手阶段我们已经用"先不发读线程"绕过了；但转发阶段读线程必须活着，
+     * 于是"写卡住"又变成可能。以前它只是静静地卡着，日志里一个字都没有，
+     * 和"程序死了"完全分不清 —— 这里把耗时打出来，一眼就能定位。 */
+#ifdef CL_HAVE_OVERLAPPED
+    InterlockedExchange(&g_write_wanted, 0);
+#endif
+    {
+        DWORD el = GetTickCount() - t0;
+        if ((el >= 2000 || sent != len) && g_wr_slow < 8) {
+            g_wr_slow++;
+            cl_log("ADB: 写设备 %d/%d 字节，耗时 %lu 毫秒%s",
+                   sent, len, (unsigned long)el,
+                   (sent != len) ? "（没写完，驱动收不下）"
+                                 : "（偏慢，多半是读线程占着设备）");
+        }
+    }
+    return (sent == len) ? sent : -1;
 }
 
 ADB_IO adbio_ce_io(void)
@@ -506,9 +802,16 @@ void adbio_ce_dump_usb_state(void (*emit)(const char *line))
     }
 }
 
+/* 把注册表实况写进运行日志（adb 打不开任何设备时用）。 */
+static void emit_to_log(const char *line)
+{
+    cl_log("%s", line);
+}
+
 int adbio_ce_open(WCHAR *out_name, int name_cap, char *reason, int reason_cap)
 {
     int i, o = 0;
+    int saw110 = 0;      /* 有候选设备报 110 = 驱动被占住（多半是上一次运行没退干净）*/
     char t[256];
     DWORD last = 0;
 
@@ -526,15 +829,31 @@ int adbio_ce_open(WCHAR *out_name, int name_cap, char *reason, int reason_cap)
         if (out_name && name_cap > 0)
             w_copy(out_name, g_name, name_cap);
         if (reason && reason_cap > 0)
-            sprintf(reason, "复用已打开的 ADB 设备 %ls", g_name);
+            put_reason_str(reason, reason_cap, "复用已打开的 ADB 设备 ", g_name);
         return 0;
     }
 
     g_fatal = 0;
+    saw110 = 0;
 
     for (i = 0; i < (int)(sizeof(g_cands) / sizeof(g_cands[0])); i++) {
-        HANDLE h = CreateFileW(g_cands[i], GENERIC_READ | GENERIC_WRITE,
-                               0, NULL, OPEN_EXISTING, 0, NULL);
+        HANDLE h;
+        int    ov = 0;
+
+#ifdef CL_HAVE_OVERLAPPED
+        /* ★ 重叠打开现在【关闭】。
+         *
+         *   实测（2026-11-07 01:43）：设备确实接受 FILE_FLAG_OVERLAPPED，
+         *   但 CancelIo 在这台机器的 coredll 上取不到 —— 读一旦挂进驱动就
+         *   收不回来，超时返回只是把「挂起」留在驱动里，下一次写照样被它挡住。
+         *   与其留一堆挂起的读，不如老老实实用同步阻塞读：
+         *   整个设备只让一个线程碰（单线程轮转），读写永不重叠。
+         *   要重新启用，把 ov 置 1 即可。 */
+        ov = 0;
+#endif
+        if (ov == 0)
+            h = CreateFileW(g_cands[i], GENERIC_READ | GENERIC_WRITE,
+                            0, NULL, OPEN_EXISTING, 0, NULL);
         /* ⚠ 错误码必须【紧接着】CreateFileW 取出来。
          *   原来是在下面 cl_log(...) 之后才 GetLastError()，
          *   而 cl_log 自己会做 WriteFile/FlushFileBuffers ——
@@ -551,7 +870,7 @@ int adbio_ce_open(WCHAR *out_name, int name_cap, char *reason, int reason_cap)
                 nm[q] = (char)g_cands[i][q];
             nm[q] = 0;
             if (h != INVALID_HANDLE_VALUE)
-                cl_log("ADB 设备已打开: %s", nm);
+                cl_log("ADB 设备已打开: %s（pid=%d）", nm, (int)GetCurrentProcessId());
             else
                 cl_log("ADB 设备 %s 打不开（错误 %lu）", nm,
                        (unsigned long)cerr);
@@ -561,8 +880,33 @@ int adbio_ce_open(WCHAR *out_name, int name_cap, char *reason, int reason_cap)
             w_copy(g_name, g_cands[i], 64);
             /* 读线程从这里开始接管设备。注意 Sleep 要放在它后面：
              * 让线程先把「第一次阻塞读」发出去，我们再往下走。 */
-            reader_start();
+            /* ★ 这里【不启动】读线程 —— 见 ce_read 里那段说明：
+             *   这台机的驱动不能同时读写同一句柄，读线程会挡住写。
+             *   握手阶段用直接阻塞读（和探针一致），
+             *   连接建立后再由外部调 adbio_ce_reader_enable() 接管。 */
             g_opened_fresh = 1;      /* 告诉上层：这是新句柄，旧连接不算数了 */
+            g_ov = ov;
+            cl_log("ADB: 设备打开方式 = %s",
+                   ov ? "重叠 I/O（读可以加超时，写不会被读长期堵住）"
+                      : "同步阻塞（读线程会占住通道，写必须等读返回）");
+
+            /* ── 试着再开一个「只写」句柄 ──
+             * 成功 = 读写各走各的句柄，半双工问题彻底绕开；
+             * 失败 = 单实例驱动，只能退回单句柄（日志会写明原因）。 */
+            if (g_hw == INVALID_HANDLE_VALUE) {
+                /* 用和读句柄一样的访问权限再开一个。
+                 * 只传 GENERIC_WRITE 时驱动可能根本不该被这样打开
+                 * （它的上下文是按读写都给的），所以这里给一样的。 */
+                HANDLE hw = CreateFileW(g_cands[i], GENERIC_READ | GENERIC_WRITE,
+                                        0, NULL, OPEN_EXISTING, 0, NULL);
+                if (hw != INVALID_HANDLE_VALUE) {
+                    g_hw = hw;
+                    cl_log("ADB: 已另开一个写专用句柄（读写分离，绕开半双工）");
+                } else {
+                    cl_log("ADB: 开不出第二个句柄（错误 %lu）——单实例驱动，读写必须串行",
+                           (unsigned long)GetLastError());
+                }
+            }
             /* 刚打开时给驱动一点时间把 USB 管道挂好。
              * 被 USB 枚举/管道建立挡掉第一包是这类驱动常见的小毛病，
              * 代价只有 150 毫秒，而且只在新开的那一次付。 */
@@ -570,10 +914,11 @@ int adbio_ce_open(WCHAR *out_name, int name_cap, char *reason, int reason_cap)
             if (out_name && name_cap > 0)
                 w_copy(out_name, g_cands[i], name_cap);
             if (reason && reason_cap > 0)
-                sprintf(reason, "已打开 ADB 设备 %ls", g_cands[i]);
+                put_reason_str(reason, reason_cap, "已打开 ADB 设备 ", g_cands[i]);
             return 0;
         }
         last = cerr;
+        if (cerr == 110) saw110 = 1;
         {
             int left = (int)sizeof(t) - o;
             if (left <= 0) break;
@@ -583,9 +928,33 @@ int adbio_ce_open(WCHAR *out_name, int name_cap, char *reason, int reason_cap)
     }
 
     if (reason && reason_cap > 0) {
-        snprintf(reason, (size_t)reason_cap - 1,
-                 "打不开任何 ADB 设备，试过：%s", o > 0 ? t : "(无)");
+        int n = snprintf(reason, (size_t)reason_cap - 1,
+                         "打不开任何 ADB 设备，试过：%s", o > 0 ? t : "(无)");
+        /* 110 是这台车机上最容易被误读的一个码：它不代表"手机没插"，
+         * 而是驱动侧的上一次打开还没释放（进程没退干净就再启动）。
+         * 只有重启车机能清，所以直接把处理办法写在界面上。 */
+        if (saw110 && n > 0 && n < reason_cap - 80) {
+            snprintf(reason + n, (size_t)(reason_cap - n) - 1,
+                     "。错误110=驱动被上一次运行占住，重启车机可清");
+        }
         reason[reason_cap - 1] = 0;
+    }
+
+    /* ★ 一个设备名都打不开 —— 这是"换一台车机就完全不通"最典型的样子。
+     *
+     *   判定只有两种，而它们的结论完全相反：
+     *     A. 注册表里【没有】ADB_Class / 255_66_1 → 这台机器根本没有 ADB 的
+     *        USB 客户端驱动（多数 WinCE 车机、平板都没有）。没有驱动就没有
+     *        任何办法在用户态发出 ADB 包，手机那边自然永远不弹「允许 USB 调试」。
+     *     B. 注册表里【有】，但设备打不开 → 驱动在，是句柄/枚举/占用的问题。
+     *   把注册表原样打出来，就不用靠猜。只打一次，避免刷屏。 */
+    {
+        static int dumped;
+        if (!dumped) {
+            dumped = 1;
+            cl_log("ADB: 打不开任何 ADB 设备 —— 下面打 USB 注册表实况（判断是驱动没有，还是驱动在但打不开）");
+            adbio_ce_dump_usb_state(emit_to_log);
+        }
     }
     return -1;
 }
@@ -619,6 +988,56 @@ void adbio_ce_close(void)
         CloseHandle(g_rthr);
         g_rthr = 0;
     }
+    if (g_hw != INVALID_HANDLE_VALUE) {
+        CloseHandle(g_hw);
+        g_hw = INVALID_HANDLE_VALUE;
+    }
+    if (g_h != INVALID_HANDLE_VALUE) {
+        CloseHandle(g_h);
+        g_h = INVALID_HANDLE_VALUE;
+    }
+    g_name[0] = 0;
+    g_fatal = 0;
+    g_rdead = 0;
+}
+
+/* ══ 强制关闭：进程退出前必须调用 ══
+ *
+ * ★ 为什么必须有这个函数（这是实测出来的真问题）：
+ *
+ *   adbio_ce_close() 在「读线程还活着」时会故意不关句柄 —— 那个设计在
+ *   【进程内反复重连】的场景下是对的（避免关一个正在被读的句柄）。
+ *
+ *   但它有个致命副作用：**进程退出的那一刻，句柄还开着**。
+ *   WinCE 的流驱动按引用计数管理，进程被结束（用户关窗口、系统回收、
+ *   或者程序崩溃）时，驱动侧的 OpenCount 不一定归零。
+ *   只要它没归零，下一次任何程序再想 CreateFile("ADB1:") 就会拿到
+ *   err=110（ERROR_OPEN_FAILED，设备存在但 Open 失败）。
+ *
+ *   现场表现就是：**跑过几次探针之后，ADB1: 再也打不开了**，
+ *   而且重插 USB 线也没用 —— 只有重启车机才恢复。
+ *   （用户这次遇到的就是这个：日志里 ADB1: err=110，其余全是 55/2。）
+ *
+ *   所以：进程退出前一定要走这里，宁可让读线程的 ReadFile 返回失败，
+ *   也要把句柄真正关掉。 */
+void adbio_ce_force_close(void)
+{
+    /* 先让读线程退出循环（它会从 ReadFile 返回，然后看到 g_rstop 退出）*/
+    g_rstop = 1;
+
+    if (g_rthr) {
+        /* 给 1.5 秒让阻塞中的 ReadFile 自己返回。关一个正在被读的句柄
+         * 在 WinCE 上是未定义行为，所以先等它。等不到也必须关 ——
+         * 否则句柄就永远泄漏在驱动侧了。 */
+        WaitForSingleObject(g_rthr, 1500);
+        CloseHandle(g_rthr);
+        g_rthr = 0;
+        g_rdead = 1;
+    }
+    if (g_hw != INVALID_HANDLE_VALUE) {
+        CloseHandle(g_hw);
+        g_hw = INVALID_HANDLE_VALUE;
+    }
     if (g_h != INVALID_HANDLE_VALUE) {
         CloseHandle(g_h);
         g_h = INVALID_HANDLE_VALUE;
@@ -630,7 +1049,8 @@ void adbio_ce_close(void)
 
 void adbio_ce_reopen(void)
 {
-    adbio_ce_close();
+    /* 重开 = 先强制关（句柄可能被读线程占着），再让下次 open 重新 CreateFile */
+    adbio_ce_force_close();
 }
 
 /* 把 HKLM\Drivers\Active 里所有已加载的设备名列出来。
@@ -675,4 +1095,43 @@ int adbio_ce_list_devices(char *out, int cap)
         if (n > 200) break;
     }
     return used;
+}
+
+/* 诊断：读线程状态一行说清楚 */
+void adbio_ce_diag(char *out, int cap)
+{
+    int p = 0;
+    if (!out || cap <= 0) return;
+#define D_AP(t) do { const char *q = (t); while (*q && p < cap - 1) out[p++] = *q++; } while (0)
+#define D_NUM(v) do { char tb[16]; int n = 0, k; unsigned uv = (unsigned)(v); \
+        if (uv == 0) tb[n++] = '0'; \
+        while (uv) { tb[n++] = (char)('0' + uv % 10); uv /= 10; } \
+        for (k = n - 1; k >= 0 && p < cap - 1; k--) out[p++] = tb[k]; } while (0)
+
+    D_AP("读线程:");
+    D_AP(g_rthr ? "已建" : "未建");
+    D_AP(" 活着:");
+    D_AP((g_rthr && !g_rdead) ? "是" : "否");
+    D_AP(" 读次数:");
+    D_NUM(g_rreads);
+    D_AP(" 读到字节:");
+    D_NUM(g_rbytes);
+    D_AP(" 缓冲中:");
+    D_NUM(g_rlen);
+    D_AP(" 丢弃:");
+    D_NUM(g_rdrop);
+    D_AP(" 最后错误:");
+    D_NUM(g_last_err);
+    out[p] = 0;
+#undef D_AP
+#undef D_NUM
+}
+
+/* 连接建立后，把读线程接上来（之后读走环形缓冲，不再阻塞写）。
+ * 为什么分开：见 ce_read 开头的说明 —— 握手阶段必须让读写不同时进行。 */
+void adbio_ce_reader_enable(void)
+{
+    if (g_h == INVALID_HANDLE_VALUE) return;
+    if (g_rthr) return;                 /* 已经在跑了 */
+    reader_start();
 }
