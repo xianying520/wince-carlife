@@ -25,6 +25,10 @@
 #  ifndef WSAEINVAL
 #    define WSAEINVAL EINVAL
 #  endif
+#  include <unistd.h>
+#  ifndef Sleep
+#    define Sleep(ms) usleep((useconds_t)((ms) * 1000))
+#  endif
 #  ifndef WSAEWOULDBLOCK
 #    define WSAEWOULDBLOCK EWOULDBLOCK
 #  endif
@@ -121,7 +125,20 @@ static int tcp_connect(MJPG *m)
         closesocket(s);
         return -4;
     }
-    nb = 0;
+    /* ⚠ 连接建立后【保持非阻塞】。
+     *
+     *   这台车机的 WinCE WinSock 有一个已记录的怪癖：
+     *   「listen socket 不会报成可读」（adbproxy.c 里为它专门写了主动 accept）。
+     *   同一个驱动下，普通连接 socket 的 select 可读通知同样不可靠：
+     *   数据明明已经躺在接收缓冲里，select 却一直返回 0。
+     *
+     *   现象就是：手机端「观众 1」一直在推流，
+     *   车机端 select 永远说没数据，直到拔线、连接被复位，
+     *   下一次 recv 才把积压的字节一次性读出来 → 正好显示一帧。
+     *
+     *   所以这里不用 select，改成非阻塞 recv 轮询：
+     *   有数据立刻拿，没数据返回 WSAEWOULDBLOCK，交给上层控制节奏。 */
+    nb = 1;
     ioctlsocket(s, FIONBIO, &nb);
 #else
     /* POSIX：直接阻塞 connect，简单可控 */
@@ -224,57 +241,52 @@ static int skip_http_header(MJPG *m)
 
 int mjpeg_poll(MJPG *m, int timeoutMs)
 {
-    fd_set rf;
-    struct timeval tv;
     int rc, space;
     const unsigned char *jpg = 0;
     int jlen;
 
     if (!m || m->sock == INVALID_SOCKET) return -1;
 
-    FD_ZERO(&rf);
-    FD_SET(m->sock, &rf);
-    tv.tv_sec  = timeoutMs / 1000;
-    tv.tv_usec = (timeoutMs % 1000) * 1000;
-
-    rc = select((int)m->sock + 1, &rf, NULL, NULL, &tv);
-    if (rc == 0) return 0;              /* 超时，正常 */
-    if (rc < 0) return -2;
+    /* 注意：这里【不】用 select 等可读。
+     *   这台车机的 WinSock 对该 socket 的可读通知不可靠（见 tcp_connect 注释），
+     *   select 会一直返回 0，数据全积在接收缓冲里出不来。
+     *   直接非阻塞 recv：有就立刻读走，没有就返回 WSAEWOULDBLOCK。
+     *   timeoutMs 只用来控制「没数据时睡多久」，避免空转烧 CPU。 */
 
     space = m->rxCap - m->rxLen;
     if (space < 16384) {
-        /* 缓冲快满还没切出整帧：只有在真的装满时才丢，避免把短数据也切坏 */
         if (m->rxLen >= m->rxCap - 1024) {
             int keep = m->rxLen / 2;
             memmove(m->rx, m->rx + keep, m->rxLen - keep);
             m->rxLen -= keep;
         }
         space = m->rxCap - m->rxLen;
-        if (space <= 0) return 1;       /* 没空间了，等下一轮 */
+        if (space <= 0) return 1;
     }
 
     rc = recv(m->sock, (char *)m->rx + m->rxLen, space, 0);
-    if (rc == 0) return -3;             /* 对端关闭 */
     if (rc < 0) {
         int err = WSAGetLastError();
-        if (err == WSAEWOULDBLOCK) return 0;
+        if (err == WSAEWOULDBLOCK) {
+            /* 现在没数据：按调用方给的节奏歇一下再试 */
+            if (timeoutMs > 0) Sleep(timeoutMs > 50 ? 50 : timeoutMs);
+            return 0;
+        }
         return -4;
     }
+    if (rc == 0) return -3;             /* 对端关闭 */
 
     m->rxLen  += rc;
     m->bytes  += rc;
 
     if (!skip_http_header(m)) return 1;  /* 还在收头 */
 
-    /* 从缓冲里切出 JPEG */
     jlen = extract_jpeg(m->rx, m->rxLen, &jpg);
     if (jlen > 0) {
         m->frames++;
         if (m->onFrame) m->onFrame(m->user, jpg, jlen);
-        /* 把这帧连同前面的 boundary/头一起消耗掉，避免下一帧错位 */
         {
             int consumed = (int)(jpg - m->rx) + jlen;
-            /* 跳过紧随其后的 \r\n，否则下次会当成数据重扫 */
             while (consumed < m->rxLen &&
                    (m->rx[consumed] == '\r' || m->rx[consumed] == '\n')) consumed++;
             memmove(m->rx, m->rx + consumed, m->rxLen - consumed);
@@ -283,7 +295,7 @@ int mjpeg_poll(MJPG *m, int timeoutMs)
         return 1;
     }
 
-    return 1;   /* 收到数据但还没凑够一帧 */
+    return 1;
 }
 
 void mjpeg_close(MJPG *m)
