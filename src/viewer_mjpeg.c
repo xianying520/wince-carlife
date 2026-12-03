@@ -271,22 +271,29 @@ static int snap_connect(int port, SOCKET *outS)
     sa.sin_port   = htons((unsigned short)port);
     sa.sin_addr.s_addr = inet_addr("127.0.0.1");
 
+    /* ⚠ 这里【不用】非阻塞 connect + select 等可写。
+     *
+     *   这台车机的 WinCE WinSock 对 socket 状态的通知不可靠
+     *   （项目里已经记录过「listen socket 不报可读」，
+     *     adbproxy.c 为它专门写了主动 accept 探测）。
+     *   连接可写通知同样不可靠 —— 一旦 select 永远返回 0，
+     *   connect 就永远「没完成」，第三步自然一直不变绿。
+     *
+     *   目标是本机回环 127.0.0.1：TCP 握手在协议栈内部瞬时完成，
+     *   阻塞式 connect 会立刻返回，不需要任何等待机制。
+     *   连上之后再把 socket 切成非阻塞，让 recv 能按需轮询。 */
+    nb = 0;
     ioctlsocket(s, FIONBIO, &nb);
     rc = connect(s, (struct sockaddr *)&sa, sizeof(sa));
     if (rc != 0) {
-        int err = WSAGetLastError();
-        if (err != WSAEWOULDBLOCK) { closesocket(s); return -2; }
+        closesocket(s);
+        return -2;
     }
-    FD_ZERO(&wf);
-    FD_SET(s, &wf);
-    tv.tv_sec = 3;
-    tv.tv_usec = 0;
-    rc = select((int)s + 1, NULL, &wf, NULL, &tv);
-    if (rc <= 0) { closesocket(s); return -3; }
 
     nb = 1;
     ioctlsocket(s, FIONBIO, &nb);
     *outS = s;
+    (void)wf; (void)tv;
     return 0;
 }
 
@@ -302,7 +309,17 @@ static int snap_fetch(int port, unsigned char *buf, int cap, int *jpgLen)
 
     n = snprintf(req, sizeof(req),
         "GET /snapshot HTTP/1.0\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
-    if (send(s, req, n, 0) != n) { closesocket(s); return -2; }
+    {
+        /* 非阻塞 socket 上一次 send 可能只写进去一部分，要写完 */
+        int sent = 0, guard = 0;
+        while (sent < n && guard++ < 400) {
+            int w = send(s, req + sent, n - sent, 0);
+            if (w > 0) { sent += w; continue; }
+            if (w < 0 && WSAGetLastError() == WSAEWOULDBLOCK) { Sleep(2); continue; }
+            break;
+        }
+        if (sent != n) { closesocket(s); return -2; }
+    }
 
     t0 = GetTickCount();
     for (;;) {
@@ -617,8 +634,13 @@ static DWORD WINAPI worker(LPVOID param)
                 } else {
                     wsprintfW(g_reason, L"Snapshot failed (code %d)", rc);
                 }
-                if (frames % 20 == 0 || frames == 0)
-                    cl_log("快照失败 rc=%d（已收 %d 帧）", rc, frames);
+                {
+                    static int failLogged;
+                    if (failLogged < 8 || (frames % 20 == 0)) {
+                        failLogged++;
+                        cl_log("快照失败 rc=%d（已收 %d 帧）", rc, frames);
+                    }
+                }
                 if (g_hwnd) InvalidateRect(g_hwnd, 0, FALSE);
 
                 /* 失败退避：3 秒起，最多 10 秒，避免写风暴堵死 USB 上行 */
