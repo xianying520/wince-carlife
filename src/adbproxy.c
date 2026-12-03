@@ -1287,7 +1287,10 @@ static ADBP_THREAD_RET ADBP_API adbp_thread(ADBP_THREAD_ARG arg)
                     if (dbblk < 6) { dbblk++; ADBP_LOG("   [转发] 进入阻塞读（有连接=%d）", any_conn); }
                 }
                 ADBP_LOCK();
-                r = adb_pump(&g_adb, 0);
+                /* 传 100ms 而不是 0：0 会一路传到设备读，
+                 * 在同步路径上等价于「等 30 秒」，MJPEG 的帧全被堵在那里。
+                 * 100ms 既能及时把数据取走，也不会让循环空转烧 CPU。 */
+                r = adb_pump(&g_adb, 100);
                 ADBP_UNLOCK();
                 {
                     static int dbret;
