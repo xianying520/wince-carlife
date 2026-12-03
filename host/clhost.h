@@ -10,6 +10,18 @@
 
 #include <arpa/inet.h>
 #include <errno.h>
+
+/* adbproxy.c / adbio_ce.c 在电脑上要用到下面这几个 Win32 基本类型，
+ * 真机的 windows.h 里有，POSIX 没有。
+ * 注意 LONG 必须是 32 位（Win32 定义），不能直接用 long ——
+ * x86-64 上 long 是 64 位，会让结构体布局和真机不一致。 */
+#ifndef CLHOST_WIN32_BASIC_TYPES
+#define CLHOST_WIN32_BASIC_TYPES
+#include <stdint.h>
+typedef int32_t   LONG;
+typedef uintptr_t DWORD_PTR;
+typedef uintptr_t ULONG_PTR;
+#endif
 #include <fcntl.h>
 #include <netdb.h>
 #include <netinet/in.h>
@@ -52,3 +64,17 @@ static inline int clhost_wsa_error(void)
 #define WSAEWOULDBLOCK    CL_WSA_WOULDBLOCK
 
 #endif /* CLHOST_H */
+
+/* InterlockedXxx：Win32 原子操作，POSIX 用 __sync 内建实现。
+ * adbproxy.c 用它做停止标志和计数器的交叉线程同步。 */
+#ifndef CLHOST_INTERLOCKED
+#define CLHOST_INTERLOCKED
+static inline LONG InterlockedExchange(volatile LONG *p, LONG v)
+{ return __sync_lock_test_and_set(p, v); }
+static inline LONG InterlockedCompareExchange(volatile LONG *p, LONG v, LONG c)
+{ return __sync_val_compare_and_swap(p, c, v); }
+static inline LONG InterlockedIncrement(volatile LONG *p)
+{ return __sync_add_and_fetch(p, 1); }
+static inline LONG InterlockedDecrement(volatile LONG *p)
+{ return __sync_sub_and_fetch(p, 1); }
+#endif
