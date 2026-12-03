@@ -23,6 +23,7 @@
 #include "mjpeg.h"
 #include "adbproxy.h"
 #include "cllog.h"
+#include "adbio_ce.h"
 #include "report.h"
 #include "display.h"
 #include "third_party/nanojpeg.h"
@@ -58,6 +59,7 @@ static WCHAR     g_status[128] = L"Starting ...";
 static SYSINFO   g_sys;
 static int       g_connected = 0;
 static int       g_have_frame = 0;
+static WCHAR     g_reason[192] = L"";      /* ADB 失败原因，直接显示在屏幕上 */
 
 static int       g_fps = 0, g_fpsCount = 0;
 static DWORD     g_fpsTick = 0;
@@ -164,6 +166,10 @@ static void paint_connect(HDC dc, const RECT *rc)
     }
 
     draw_text_xy(dc, 20, h - 96, g_status, C_TEXT);
+
+    /* ADB 失败原因：这一步最常出问题，必须让用户看得到（能拍照） */
+    if (g_reason[0])
+        draw_text_xy(dc, 20, h - 122, g_reason, C_ERR);
 
     {
         int done = 0;
@@ -362,17 +368,33 @@ static DWORD WINAPI worker(LPVOID param)
             localPort = ports[0];
             set_step(0, 2);
             set_step(1, 2);
+            g_reason[0] = 0;
             cl_log("ADB 已就绪，本地转发端口 = %d", localPort);
             break;
         }
 
         cl_log("ADB 未就绪（%d）：%s", rc, reason);
+        {
+            static int dumped = 0;
+            if (!dumped) {
+                char devs[2048];
+                devs[0] = 0;
+                cl_log("---- 车机可见的 USB 设备 ----");
+                if (adbio_ce_list_devices(devs, (int)sizeof(devs)) > 0)
+                    cl_log("%s", devs);
+                else
+                    cl_log("(一个都没有：线没插好 / 不是数据线 / 车机 USB 不是 host 模式)");
+                cl_log("---- 设备列表结束 ----");
+                dumped = 1;
+            }
+        }
         set_step(1, 3);
         {
-            WCHAR w[160];
-            MultiByteToWideChar(CP_ACP, 0, reason[0] ? reason : "等待手机授权", -1, w, 159);
-            w[159] = 0;
-            set_status(w);
+            /* 原因同时上屏：用户能直接看到卡在哪，不用等日志 */
+            MultiByteToWideChar(CP_ACP, 0, reason[0] ? reason : "waiting for phone",
+                                -1, g_reason, 190);
+            g_reason[191] = 0;
+            if (g_hwnd) InvalidateRect(g_hwnd, 0, FALSE);
         }
         Sleep(1500);
         attempt++;
