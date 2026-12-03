@@ -241,6 +241,124 @@ static void paint_video(HDC dc, const RECT *rc)
     DeleteObject(fnt);
 }
 
+/* ---------------------------------------------------------------- 快照轮询
+ *
+ * 为什么放弃 MJPEG 长连接：
+ *   这台车机的 ADB 驱动在「没有数据」时会阻塞约 30 秒才返回，
+ *   而同步阻塞模式下 timeout 参数被忽略（见 adbio_ce.c）。
+ *   长连接要求持续读，一旦某次读卡住整条转发循环就停摆：
+ *   实机日志 [20.885] 进阻塞读 -> [112.334] 才返回（91 秒），
+ *   期间 1.2MB 积压，待发缓冲撞上 1MB 上限后连接被我们自己关掉。
+ *
+ * 改成「一次一帧」：每次建一条短连接，只要一个 JPEG（约 30KB），读完立刻关。
+ * 数据量小，读会很快返回，不会触发那个 30 秒阻塞。
+ */
+
+static int snap_connect(int port, SOCKET *outS)
+{
+    struct sockaddr_in sa;
+    SOCKET s;
+    u_long nb = 1;
+    fd_set wf;
+    struct timeval tv;
+    int rc;
+
+    s = socket(AF_INET, SOCK_STREAM, 0);
+    if (s == INVALID_SOCKET) return -1;
+
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_port   = htons((unsigned short)port);
+    sa.sin_addr.s_addr = inet_addr("127.0.0.1");
+
+    ioctlsocket(s, FIONBIO, &nb);
+    rc = connect(s, (struct sockaddr *)&sa, sizeof(sa));
+    if (rc != 0) {
+        int err = WSAGetLastError();
+        if (err != WSAEWOULDBLOCK) { closesocket(s); return -2; }
+    }
+    FD_ZERO(&wf);
+    FD_SET(s, &wf);
+    tv.tv_sec = 3;
+    tv.tv_usec = 0;
+    rc = select((int)s + 1, NULL, &wf, NULL, &tv);
+    if (rc <= 0) { closesocket(s); return -3; }
+
+    nb = 1;
+    ioctlsocket(s, FIONBIO, &nb);
+    *outS = s;
+    return 0;
+}
+
+static int snap_fetch(int port, unsigned char *buf, int cap, int *jpgLen)
+{
+    SOCKET s;
+    char req[160];
+    int  n, hdrEnd = -1, need = -1, got = 0;
+    DWORD t0;
+
+    *jpgLen = 0;
+    if (snap_connect(port, &s) != 0) return -1;
+
+    n = snprintf(req, sizeof(req),
+        "GET /snapshot HTTP/1.0\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+    if (send(s, req, n, 0) != n) { closesocket(s); return -2; }
+
+    t0 = GetTickCount();
+    for (;;) {
+        if (GetTickCount() - t0 > 4000) { closesocket(s); return -3; }
+
+        if (got < cap) {
+            int r = recv(s, (char *)buf + got, cap - got, 0);
+            if (r > 0) {
+                got += r;
+            } else if (r == 0) {
+                break;
+            } else {
+                if (WSAGetLastError() != WSAEWOULDBLOCK) break;
+                Sleep(5);
+            }
+        } else {
+            break;
+        }
+
+        if (hdrEnd < 0 && got >= 4) {
+            int i;
+            for (i = 0; i + 3 < got; i++) {
+                if (buf[i]=='\r' && buf[i+1]=='\n' && buf[i+2]=='\r' && buf[i+3]=='\n') {
+                    hdrEnd = i + 4;
+                    break;
+                }
+            }
+            if (hdrEnd > 0) {
+                int i;
+                for (i = 0; i + 15 < hdrEnd; i++) {
+                    if (memcmp(buf + i, "Content-Length:", 15) == 0) {
+                        int v = 0, k = i + 15;
+                        while (k < hdrEnd && (buf[k] < '0' || buf[k] > '9')) k++;
+                        while (k < hdrEnd && buf[k] >= '0' && buf[k] <= '9') {
+                            v = v * 10 + (buf[k] - '0'); k++;
+                        }
+                        need = v;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if (hdrEnd > 0 && need > 0 && got - hdrEnd >= need) break;
+    }
+    closesocket(s);
+
+    if (hdrEnd <= 0) return -4;
+    if (need <= 0)   return -5;
+    if (got - hdrEnd < need) return -6;
+
+    memmove(buf, buf + hdrEnd, (size_t)need);
+    *jpgLen = need;
+    return 0;
+}
+
 /* ---------------------------------------------------------------- 触摸回传 */
 
 /* 把触摸坐标 POST 给手机。手机端 /touch 接口接收归一化 0..1 坐标。
@@ -449,90 +567,69 @@ static DWORD WINAPI worker(LPVOID param)
         if (attempt > 600) { cl_log("等待超时"); break; }
     }
 
-    /* ---- 第二步：拉 MJPEG ---- */
+    /* ---- 第二步：快照轮询 ----
+     *
+     * 不用 MJPEG 长连接：这台车机的 ADB 驱动「没数据时阻塞 30 秒」，
+     * 而同步读忽略超时参数，长连接必然把转发循环拖死（实测 91 秒）。
+     * 一次一帧的短连接数据量小，读完立刻关，绕开这个限制。 */
     attempt = 0;
-    while (!g_quit && localPort > 0) {
-        SYSINFO si;
+    {
+        static unsigned char jbuf[256 * 1024];
+        int frames = 0;
+        DWORD tStat = GetTickCount();
 
-        set_status(attempt == 0 ? L"Starting video service ..." : L"Reconnecting video service ...");
-        set_step(2, 1);
+        while (!g_quit && localPort > 0) {
+            int jlen = 0;
+            int rc;
 
-        /* 报到：手机收到就知道车机连上了，把开始按钮点亮 */
-        /* 报到只发一次就够 —— 每次重连都发等于给 USB 上行再加一份负担。
-         * （手机端只需要知道「车机连上了」，重复上报没有意义） */
-        if (!g_reported) {
-            report_collect(&si);
-            if (report_send("127.0.0.1", localPort, &si) == 0) {
-                g_reported = 1;
+            set_status(L"Receiving frames ...");
+            set_step(2, 1);
+
+            /* 报到只在第一次做 */
+            if (!g_reported) {
+                SYSINFO si;
+                report_collect(&si);
+                if (report_send("127.0.0.1", localPort, &si) == 0) {
+                    g_reported = 1;
+                    cl_log("车机信息已上报");
+                }
+            }
+
+            rc = snap_fetch(localPort, jbuf, (int)sizeof(jbuf), &jlen);
+            if (rc == 0 && jlen > 0) {
                 set_step(2, 2);
-                cl_log("车机信息已上报");
-            }
-        } else {
-            set_step(2, 2);
-        }
-        if (!g_reported) {
-            /* 上报都要连 8848，失败基本等于「手机端没在跑」 */
-            wcscpy(g_reason, L"No answer from phone - is the phone app open?");
-            cl_log("车机信息上报失败（端口 %d）：手机端 8848 可能没在监听", localPort);
-        }
-
-        g_mjpeg = 0;
-        {
-        int rcOpen = mjpeg_open(&g_mjpeg, "127.0.0.1", localPort,
-                                on_frame, on_state, 0);
-        if (rcOpen == 0) {
-            g_connected = 1;
-            cl_log("MJPEG 已连接");
-            if (g_hwnd) InvalidateRect(g_hwnd, 0, FALSE);
-
-            while (!g_quit) {
-                int rc = mjpeg_poll(g_mjpeg, 300);
-                if (rc < 0) { cl_log("MJPEG 断开 rc=%d", rc); break; }
-            }
-
-            g_connected = 0;
-            mjpeg_close(g_mjpeg);
-            g_mjpeg = 0;
-            if (g_hwnd) InvalidateRect(g_hwnd, 0, FALSE);
-        } else {
-            /* ⚠ 连接失败必须同时上屏。
-             *   原来这里只写日志，屏幕上第三步一直亮着蓝色「进行中」，
-             *   现场看到的就是「卡在第三步、没有画面」，完全无从判断原因。
-             *   最常见的原因是【手机上的 App 没打开】——8848 没有监听，
-             *   adb 转发就会立刻被拒绝。 */
-            set_step(2, 3);
-            /* mjpeg_open 的失败码对应人话 */
-            if (rcOpen == -3) {
-                wcscpy(g_reason, L"Phone app not running? Open CarModeLite on phone");
-            } else if (rcOpen == -4) {
-                wcscpy(g_reason, L"Connect timeout - phone not listening on 8848");
+                on_frame(0, jbuf, jlen);          /* 解码 + 显示 */
+                frames++;
+                g_connected = 1;
+                g_reason[0] = 0;
+                if ((GetTickCount() - tStat) > 3000) {
+                    tStat = GetTickCount();
+                    cl_log("快照累计 %d 帧，最近一帧 %d 字节", frames, jlen);
+                }
+                if (g_hwnd) InvalidateRect(g_hwnd, 0, FALSE);
+                Sleep(60);                         /* 约 10fps 上限 */
             } else {
-                wsprintfW(g_reason, L"Video connect failed (code %d, port %d)",
-                          rcOpen, localPort);
-            }
-            cl_log("MJPEG 连接失败 rc=%d（端口 %d）", rcOpen, localPort);
-            if (g_hwnd) InvalidateRect(g_hwnd, 0, FALSE);
-        }
-        }
+                set_step(2, 3);
+                if (rc == -5) {
+                    wcscpy(g_reason, L"Phone has no frame yet (CarLife not streaming?)");
+                } else if (rc == -1 || rc == -2 || rc == -3) {
+                    wcscpy(g_reason, L"Snapshot connect failed - is phone app open?");
+                } else {
+                    wsprintfW(g_reason, L"Snapshot failed (code %d)", rc);
+                }
+                if (frames % 20 == 0 || frames == 0)
+                    cl_log("快照失败 rc=%d（已收 %d 帧）", rc, frames);
+                if (g_hwnd) InvalidateRect(g_hwnd, 0, FALSE);
 
-        /* ⚠ 重连间隔不能太短。
-         *
-         *   实机日志（carlife-log.txt）：
-         *     每 1.2 秒重连一次 → 每次都发一遍 OPEN（24 字节）
-         *     而手机正在大量下行推帧，USB 上行被挤满：
-         *       「写设备 0/24 字节，耗时 1232 毫秒（没写完，驱动收不下）」
-         *     → 开通道失败 → 连接被关 → 立刻再重连 → 写风暴
-         *   一旦进入这个循环，就再也开不出通道了。
-         *
-         *   改成退避：3 秒起，每失败一次加 1 秒，最多 10 秒。
-         *   短暂故障能自愈，长期故障也不会把 USB 上行走廊堵死。 */
-        {
-            int waitMs = 3000 + (attempt > 7 ? 7 : attempt) * 1000;
-            if (waitMs > 10000) waitMs = 10000;
-            Sleep(waitMs);
+                /* 失败退避：3 秒起，最多 10 秒，避免写风暴堵死 USB 上行 */
+                {
+                    int waitMs = 3000 + (attempt > 7 ? 7 : attempt) * 1000;
+                    if (waitMs > 10000) waitMs = 10000;
+                    Sleep(waitMs);
+                }
+                attempt++;
+            }
         }
-        attempt++;
-        if (attempt > 500) break;
     }
 
     cl_log("=== 线程结束 ===");
