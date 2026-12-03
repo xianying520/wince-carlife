@@ -1317,7 +1317,9 @@ static ADBP_THREAD_RET ADBP_API adbp_thread(ADBP_THREAD_ARG arg)
                 /* 传 0 (=阻塞到有数据或驱动返回)，和参考实现一致。
                  * 会不会卡死取决于上层什么时候允许走到这里 ——
                  * 由上面的宽限期控制，不是靠这里的超时值。 */
-                r = adb_pump(&g_adb, 0);
+                /* 传 100ms 上界：不能无限期卡在这里，
+                 * 否则主循环的 flush/accept 全部停摆（见 adbio_ce.c 的说明）。 */
+                r = adb_pump(&g_adb, 100);
                 ADBP_UNLOCK();
                 g_diagPumpN++;
                 if (r > 0) g_diagPumpOk++;
