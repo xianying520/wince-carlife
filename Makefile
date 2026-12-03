@@ -111,7 +111,7 @@ $(CLIENT_EXE): $(BUILD)/huclient.o $(BUILD)/carlife.o
 	$(CC) $(LDFLAGS) -o $@ $^ $(CORELIB) $(NETLIB)
 
 # ⭐ 最终程序：收帧 → nanojpeg 解码 → 显示 → 触摸回传
-viewer: $(VIEWER_EXE) $(MJPEG_EXE)
+viewer: $(VIEWER_EXE)
 	@echo "==> 最终程序: $(VIEWER_EXE)"
 	@ls -l $(VIEWER_EXE)
 
@@ -119,8 +119,11 @@ mjpeg: $(MJPEG_EXE)
 	@echo "==> MJPEG 版: $(MJPEG_EXE)"
 	@ls -l $(MJPEG_EXE)
 
-$(MJPEG_EXE): $(BUILD)/viewer_mjpeg.o $(BUILD)/mjpeg.o $(BUILD)/report.o \
-              $(BUILD)/display.o $(BUILD)/nanojpeg.o
+MJPEG_OBJS := $(BUILD)/viewer_mjpeg.o $(BUILD)/mjpeg.o $(BUILD)/report.o \
+              $(BUILD)/display.o $(BUILD)/nanojpeg.o $(BUILD)/adbproxy.o \
+              $(BUILD)/adb.o $(BUILD)/adbio_ce.o $(BUILD)/rsa.o $(BUILD)/cllog.o
+
+$(MJPEG_EXE): $(MJPEG_OBJS)
 	$(CC) $(LDFLAGS) -o $@ $^ $(CORELIB) $(NETLIB)
 
 $(BUILD)/mjpeg.o: src/mjpeg.c src/mjpeg.h | $(BUILD)
