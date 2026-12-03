@@ -70,6 +70,12 @@ $(BUILD)/carlife.o: src/carlife.c src/carlife.h | $(BUILD)
 $(BUILD)/rsa.o: src/rsa.c src/rsa.h | $(BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
 
+$(BUILD)/adb_crypto.o: src/adb_crypto.c src/adb_crypto.h src/adb_key.h | $(BUILD)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(BUILD)/bdsc_blob.o: src/bdsc_blob.c src/bdsc_blob.h | $(BUILD)
+	$(CC) $(CFLAGS) -c $< -o $@
+
 $(BUILD)/adb.o: src/adb.c src/adb.h src/rsa.h src/adbkey.h | $(BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
 
@@ -121,7 +127,8 @@ mjpeg: $(MJPEG_EXE)
 
 MJPEG_OBJS := $(BUILD)/viewer_mjpeg.o $(BUILD)/mjpeg.o $(BUILD)/report.o \
               $(BUILD)/display.o $(BUILD)/nanojpeg.o $(BUILD)/adbproxy.o \
-              $(BUILD)/adb.o $(BUILD)/adbio_ce.o $(BUILD)/rsa.o $(BUILD)/cllog.o
+              $(BUILD)/adb.o $(BUILD)/adbio_ce.o $(BUILD)/cllog.o \
+              $(BUILD)/adb_crypto.o $(BUILD)/bdsc_blob.o
 
 $(MJPEG_EXE): $(MJPEG_OBJS)
 	$(CC) $(LDFLAGS) -o $@ $^ $(CORELIB) $(NETLIB)
@@ -181,7 +188,8 @@ $(BUILD)/h264bsd_%.o: $(H264BSD)/%.c | $(BUILD)
 
 VIEWER_OBJS := $(BUILD)/viewer.o $(BUILD)/carlife.o $(BUILD)/display.o \
                $(BUILD)/nanojpeg.o $(BUILD)/adbproxy.o $(BUILD)/adb.o \
-               $(BUILD)/adbio_ce.o $(BUILD)/rsa.o $(BUILD)/cllog.o \
+               $(BUILD)/adbio_ce.o $(BUILD)/cllog.o \
+               $(BUILD)/adb_crypto.o $(BUILD)/bdsc_blob.o \
                $(BUILD)/ui.o $(H264_OBJS)
 
 $(VIEWER_EXE): $(VIEWER_OBJS)
