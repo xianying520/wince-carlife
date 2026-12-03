@@ -887,7 +887,7 @@ int adbio_ce_open(WCHAR *out_name, int name_cap, char *reason, int reason_cap)
          *   没数据 200ms 就返回，主循环能继续干活，不会再卡死。
          *
          *   如果实机出现「读设备失败 / 挂起堆积」，把这里改回 0 即可。 */
-        ov = 1;
+        ov = 0;
 #endif
         if (ov == 0)
             h = CreateFileW(g_cands[i], GENERIC_READ | GENERIC_WRITE,
