@@ -415,12 +415,16 @@ static DWORD WINAPI worker(LPVOID param)
             set_step(2, 2);
             cl_log("车机信息已上报");
         } else {
-            cl_log("车机信息上报失败（端口 %d）", localPort);
+            /* 上报都要连 8848，失败基本等于「手机端没在跑」 */
+            wcscpy(g_reason, L"No answer from phone - is the phone app open?");
+            cl_log("车机信息上报失败（端口 %d）：手机端 8848 可能没在监听", localPort);
         }
 
         g_mjpeg = 0;
-        if (mjpeg_open(&g_mjpeg, "127.0.0.1", localPort,
-                       on_frame, on_state, 0) == 0) {
+        {
+        int rcOpen = mjpeg_open(&g_mjpeg, "127.0.0.1", localPort,
+                                on_frame, on_state, 0);
+        if (rcOpen == 0) {
             g_connected = 1;
             cl_log("MJPEG 已连接");
             if (g_hwnd) InvalidateRect(g_hwnd, 0, FALSE);
@@ -435,7 +439,24 @@ static DWORD WINAPI worker(LPVOID param)
             g_mjpeg = 0;
             if (g_hwnd) InvalidateRect(g_hwnd, 0, FALSE);
         } else {
-            cl_log("MJPEG 连接失败（端口 %d）", localPort);
+            /* ⚠ 连接失败必须同时上屏。
+             *   原来这里只写日志，屏幕上第三步一直亮着蓝色「进行中」，
+             *   现场看到的就是「卡在第三步、没有画面」，完全无从判断原因。
+             *   最常见的原因是【手机上的 App 没打开】——8848 没有监听，
+             *   adb 转发就会立刻被拒绝。 */
+            set_step(2, 3);
+            /* mjpeg_open 的失败码对应人话 */
+            if (rcOpen == -3) {
+                wcscpy(g_reason, L"Phone app not running? Open CarModeLite on phone");
+            } else if (rcOpen == -4) {
+                wcscpy(g_reason, L"Connect timeout - phone not listening on 8848");
+            } else {
+                wsprintfW(g_reason, L"Video connect failed (code %d, port %d)",
+                          rcOpen, localPort);
+            }
+            cl_log("MJPEG 连接失败 rc=%d（端口 %d）", rcOpen, localPort);
+            if (g_hwnd) InvalidateRect(g_hwnd, 0, FALSE);
+        }
         }
 
         Sleep(1200);
