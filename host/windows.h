@@ -41,3 +41,10 @@ typedef long LONG;
 #define HOST_GETPID_DEFINED
 static inline DWORD GetCurrentProcessId(void) { return 1; }
 #endif
+
+/* adbproxy.c 用它把函数指针转成整数（诊断用），真机上是 ULONG_PTR */
+#ifndef HOST_DWORD_PTR_DEFINED
+#define HOST_DWORD_PTR_DEFINED
+typedef unsigned long DWORD_PTR;
+typedef unsigned long ULONG_PTR;
+#endif
