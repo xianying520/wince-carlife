@@ -81,6 +81,7 @@ typedef struct {
     int            hdr_have;
     int            pay_have;
     int            pay_need;    /* >0 表示「包体还没收完，别去读包头」 */
+    int            pay_drop;    /* 1 = 这个包太大、读完丢弃（保持流对齐）*/
     unsigned int   pend_cmd, pend_a0, pend_a1;   /* 上面那个包的头信息 */
 
     /* ⚠ 再强调一次：这个结构里【没有任何需要 free 的东西】。
@@ -122,6 +123,12 @@ int  adb_send(ADB *a, int chan, const unsigned char *data, int len);
 
 /* 收一轮并分发到各通道。返回处理的包数（0 = 本轮没数据，正常），<0 传输错。 */
 int  adb_pump(ADB *a, int timeout_ms);
+/* 非阻塞开通道：begin 只发 OPEN 立刻返回 local_id；poll 用 0 超时收应答。
+ * 返回：1 还在等 / 0 已开 / -1 本轮无消息 / -2 设备错 / -3 被拒 */
+int  adb_open_begin(ADB *a, const char *service);
+int  adb_open_poll(ADB *a, int local_id);
+/* 诊断：各通道接收缓冲容量总和 */
+int  adb_rx_cap_total(void);
 
 /* 从通道缓冲取数据。返回取到的字节数，0 = 暂时没有，<0 = 通道已关。 */
 int  adb_recv(ADB *a, int chan, unsigned char *out, int cap);
@@ -143,6 +150,14 @@ int  adb_find_carlife_pkg(const char *pm_output, char *out, int cap);
 
 /* 主动关掉一条通道（本地连接断开时调用） */
 int  adb_close_chan(ADB *a, int chan);
+
+/* 用 SYNC 服务把文件推到手机（ADB 的文件传输协议）。
+ * 为什么需要：这台车上真正能用的实现（CECarLife.exe）靠它把 bdsc
+ * 推到 /data/local/tmp/ 再 chmod 777 执行 —— 手机端不跑这个守护进程
+ * 可能就不会监听 7240。只有 shell: 和 tcp: 是不够的。
+ * 返回 0 成功；-2 参数错；-3/-5 发送失败；-4 手机拒绝；-6 DONE 失败。 */
+int  adb_sync_push(ADB *a, const char *remote, const unsigned char *data, int len,
+                   int mode, int timeout_ms);
 
 /* 通道是否已被对端关闭 */
 int  adb_chan_closed(ADB *a, int chan);
