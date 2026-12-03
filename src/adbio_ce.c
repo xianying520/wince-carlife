@@ -11,7 +11,10 @@
  *   按原样补一份声明：与 SDK 里的原型逐字一致，重复声明在 C 里是合法的。 */
 /* 本机 tcc 语法检查用的桩头（tools/hostinc）里没有 OVERLAPPED，
    那里整段重叠 I/O 代码都不参与编译；真机交叉编译才会走到。 */
-#ifndef CL_WINDEF_STUB_H
+/* ⚠ 除了 stub 头，host 测试（-DCL_HOST_TEST）也要跳过整段重叠 I/O：
+ *   测试用的兼容层里没有 OVERLAPPED / CreateEventW / CancelIo 这些，
+ *   而 host 测试本身也不模拟异步完成，跳过它对验证结果毫无影响。 */
+#if !defined(CL_WINDEF_STUB_H) && !defined(CL_HOST_TEST)
 #define CL_HAVE_OVERLAPPED 1
 #ifndef FILE_FLAG_OVERLAPPED
 #define FILE_FLAG_OVERLAPPED 0x40000000
