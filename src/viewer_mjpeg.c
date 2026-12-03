@@ -21,6 +21,8 @@
 #include <stdlib.h>
 
 #include "mjpeg.h"
+#include "adbproxy.h"
+#include "cllog.h"
 #include "report.h"
 #include "display.h"
 #include "third_party/nanojpeg.h"
@@ -52,7 +54,7 @@ static MJPG     *g_mjpeg = 0;
 static HANDLE    g_thread = 0;
 static volatile int g_quit = 0;
 
-static WCHAR     g_status[128] = L"正在准备 ...";
+static WCHAR     g_status[128] = L"Starting ...";
 static SYSINFO   g_sys;
 static int       g_connected = 0;
 static int       g_have_frame = 0;
@@ -67,7 +69,7 @@ static int       g_sw = 800, g_sh = 480;
 #define STEP_N 4
 static int g_stepState[STEP_N];
 static const WCHAR *g_stepName[STEP_N] = {
-    L"USB 连接", L"ADB 授权", L"画面服务", L"接收画面"
+    L"USB device", L"ADB authorize", L"Video service", L"Receiving"
 };
 
 /* ---------------------------------------------------------------- 工具 */
@@ -87,20 +89,37 @@ static void set_step(int i, int st)
     if (g_hwnd) InvalidateRect(g_hwnd, 0, FALSE);
 }
 
-/* ---------------------------------------------------------------- 绘制 */
+/* ---------------------------------------------------------------- 绘制
+ *
+ * 只用 ui.c 里标注为「已在车机验证过」的 API：
+ *   FillRect / GetStockObject / SelectObject / SetBkMode / SetTextColor / DrawTextW
+ * 不用 CreatePen / Ellipse —— ui.c 注释明确写了这几个在车机上没验证过。
+ * 实测反馈画面有锯齿色块，正是细线画笔在低色深屏上的典型表现。
+ *
+ * 文字一律 ASCII：车机的 SYSTEM_FONT 不一定含中文，会显示成方块。
+ */
 
-/* CeGCC 的 coredll 导入表里没有 TextOutW/Arc，只有 DrawTextW/Ellipse/Rectangle。
- * 这两个函数是全项目验证过能链接的，所有绘制都走它们。 */
-static void draw_text(HDC dc, int x, int y, const WCHAR *t, COLORREF col)
+static void fill_rect(HDC dc, int x, int y, int w, int h, COLORREF col)
+{
+    RECT r;
+    HBRUSH b;
+    if (w <= 0 || h <= 0) return;
+    r.left = x; r.top = y; r.right = x + w; r.bottom = y + h;
+    b = CreateSolidBrush(col);
+    FillRect(dc, &r, b);
+    DeleteObject(b);
+}
+
+static void draw_text_xy(HDC dc, int x, int y, const WCHAR *t, COLORREF col)
 {
     RECT r;
     SetTextColor(dc, col);
     SetBkMode(dc, TRANSPARENT);
-    r.left = x; r.top = y; r.right = x + 2000; r.bottom = y + 40;
-    DrawTextW(dc, t, -1, &r, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    r.left = x; r.top = y; r.right = x + 1200; r.bottom = y + 60;
+    DrawTextW(dc, t, -1, &r, DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX);
 }
 
-static void draw_text_c(HDC dc, int cx, int y, const WCHAR *t, COLORREF col)
+static void draw_text_center(HDC dc, int cx, int y, const WCHAR *t, COLORREF col)
 {
     RECT r;
     SIZE sz;
@@ -109,162 +128,67 @@ static void draw_text_c(HDC dc, int cx, int y, const WCHAR *t, COLORREF col)
     if (GetTextExtentPoint32W(dc, t, (int)wcslen(t), &sz) && sz.cx > 0)
         x = cx - sz.cx / 2;
     SetTextColor(dc, col);
-    r.left = x; r.top = y; r.right = x + 2000; r.bottom = y + 40;
-    DrawTextW(dc, t, -1, &r, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    r.left = x; r.top = y; r.right = x + 1200; r.bottom = y + 60;
+    DrawTextW(dc, t, -1, &r, DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX);
 }
 
-
-/* 状态环：cdll 没有 Arc，用 Ellipse 画环 + 底部进度条表示进度。
- * 视觉上仍是仪表盘：外圈是状态色，底部一条进度条指示步骤完成度。 */
-static void draw_ring(HDC dc, int cx, int cy, int r, int pct, COLORREF col)
-{
-    HPEN pen, old;
-    int d = r * 2;
-    (void)d;
-
-    /* 外环 */
-    pen = CreatePen(PS_SOLID, 5, col);
-    old = (HPEN)SelectObject(dc, pen);
-    Ellipse(dc, cx - r, cy - r, cx + r, cy + r);
-    SelectObject(dc, old);
-    DeleteObject(pen);
-
-    /* 内环（细、暗），形成双环观感 */
-    pen = CreatePen(PS_SOLID, 2, C_LINE);
-    old = (HPEN)SelectObject(dc, pen);
-    Ellipse(dc, cx - r + 10, cy - r + 10, cx + r - 10, cy + r - 10);
-    SelectObject(dc, old);
-    DeleteObject(pen);
-
-    /* 底部进度条：宽度按 pct 填充 */
-    if (pct > 0) {
-        RECT bar, fill;
-        HBRUSH b, b2;
-        int barW = r * 2;
-        int barH = 8;
-        int barX = cx - r;
-        int barY = cy + r + 10;
-
-        bar.left = barX; bar.top = barY;
-        bar.right = barX + barW; bar.bottom = barY + barH;
-        b = CreateSolidBrush(C_LINE);
-        FillRect(dc, &bar, b);
-        DeleteObject(b);
-
-        fill = bar;
-        fill.right = barX + (barW * pct) / 100;
-        b2 = CreateSolidBrush(col);
-        FillRect(dc, &fill, b2);
-        DeleteObject(b2);
-    }
-}
-
-/* 画状态点 */
-static void draw_dot(HDC dc, int x, int y, int r, COLORREF col)
-{
-    HBRUSH br = CreateSolidBrush(col);
-    HBRUSH old = (HBRUSH)SelectObject(dc, br);
-    HPEN pen = CreatePen(PS_SOLID, 1, col);
-    HPEN oldPen = (HPEN)SelectObject(dc, pen);
-    Ellipse(dc, x - r, y - r, x + r, y + r);
-    SelectObject(dc, oldPen);
-    SelectObject(dc, old);
-    DeleteObject(pen);
-    DeleteObject(br);
-}
-
-/* 连接仪表盘 */
 static void paint_connect(HDC dc, const RECT *rc)
 {
-    HBRUSH bg = CreateSolidBrush(C_BG);
-    FillRect(dc, rc, bg);
-    DeleteObject(bg);
+    int w = rc->right - rc->left;
+    int h = rc->bottom - rc->top;
+    int i;
+    WCHAR buf[128];
 
-    SetBkMode(dc, TRANSPARENT);
+    fill_rect(dc, 0, 0, w, h, C_BG);
+
+    fill_rect(dc, 0, 0, w, 3, g_connected ? C_ACCENT2 : C_ACCENT);
+    draw_text_xy(dc, 16, 12, L"CarMode Lite", C_TEXT);
+    if (g_sys.width > 0) {
+        wsprintfW(buf, L"%d x %d  %d bpp", g_sys.width, g_sys.height, g_sys.bpp);
+        draw_text_xy(dc, 16, 40, buf, C_DIM);
+    }
+
     {
-        int w = rc->right - rc->left;
-        int h = rc->bottom - rc->top;
-        int cx = w / 2;
-        int cy = h / 2 - 40;
-        int r  = (h / 5 < 62) ? h / 5 : 62;
-        int i;
-        WCHAR buf[128];
-
-        /* 大圆环：已完成的步骤比例 */
-        {
-            int done = 0;
-            for (i = 0; i < STEP_N; i++) if (g_stepState[i] == 2) done++;
-            draw_ring(dc, cx, cy, r, (done * 100) / STEP_N,
-                      g_connected ? C_ACCENT2 : C_ACCENT);
-        }
-
-        /* 环内文字 */
-        {
-            const WCHAR *t = g_connected ? L"已连接" : L"连接中";
-            draw_text_c(dc, cx, cy - 14, t, g_connected ? C_ACCENT2 : C_ACCENT);
-        }
-
-        /* 状态文字 */
-        draw_text_c(dc, cx, cy + r + 26, g_status, C_TEXT);
-
-        /* 车机信息 */
-        if (g_sys.width > 0) {
-            wsprintfW(buf, L"%d x %d   %d 位色", g_sys.width, g_sys.height, g_sys.bpp);
-            draw_text(dc, 32, 20, buf, C_DIM);
-        }
-
-        /* 步骤列表 */
-        {
-            int y0 = cy + r + 66;
-            for (i = 0; i < STEP_N; i++) {
-                COLORREF c = (g_stepState[i] == 2) ? C_ACCENT2
-                           : (g_stepState[i] == 1) ? C_ACCENT
-                           : (g_stepState[i] == 3) ? C_ERR : C_LINE;
-                draw_dot(dc, 48, y0 + i * 26, 5, c);
-                draw_text(dc, 66, y0 + i * 26 - 10, g_stepName[i],
-                          (g_stepState[i] == 0) ? C_DIM : C_TEXT);
-            }
-        }
-
-        /* 右下角提示 */
-        {
-            const WCHAR *tip = L"用 USB 线连接车机与手机";
-            SIZE sz;
-            if (GetTextExtentPoint32W(dc, tip, (int)wcslen(tip), &sz))
-                draw_text(dc, w - sz.cx - 24, h - 32, tip, C_DIM);
+        int y0 = 90;
+        static const WCHAR *name[STEP_N] = {
+            L"USB device", L"ADB authorize", L"Video service", L"Receiving"
+        };
+        for (i = 0; i < STEP_N; i++) {
+            COLORREF c = (g_stepState[i] == 2) ? C_ACCENT2
+                       : (g_stepState[i] == 1) ? C_ACCENT
+                       : (g_stepState[i] == 3) ? C_ERR : C_LINE;
+            fill_rect(dc, 20, y0 + i * 34, 10, 22, c);
+            draw_text_xy(dc, 40, y0 + i * 34, name[i],
+                         (g_stepState[i] == 0) ? C_DIM : C_TEXT);
         }
     }
+
+    draw_text_xy(dc, 20, h - 96, g_status, C_TEXT);
+
+    {
+        int done = 0;
+        int barY = h - 54;
+        for (i = 0; i < STEP_N; i++) if (g_stepState[i] == 2) done++;
+        fill_rect(dc, 20, barY, w - 40, 18, C_LINE);
+        if (done > 0)
+            fill_rect(dc, 20, barY, ((w - 40) * done) / STEP_N, 18,
+                      g_connected ? C_ACCENT2 : C_ACCENT);
+    }
+
+    draw_text_xy(dc, 20, h - 28, L"Plug USB cable between head unit and phone", C_DIM);
 }
 
-/* 画面视图：全屏显示 + 细状态条 */
 static void paint_video(HDC dc, const RECT *rc)
 {
-    HBRUSH bg = CreateSolidBrush(RGB(0, 0, 0));
-    FillRect(dc, rc, bg);
-    DeleteObject(bg);
+    WCHAR buf[96];
 
+    fill_rect(dc, 0, 0, rc->right, rc->bottom, RGB(0, 0, 0));
     disp_paint(&g_disp, dc, rc);
 
-    /* 顶部细状态条 */
-    {
-        RECT bar = *rc;
-        WCHAR buf[96];
-        HBRUSH b = CreateSolidBrush(RGB(0, 0, 0));
-        bar.bottom = bar.top + 22;
-        FillRect(dc, &bar, b);
-        DeleteObject(b);
-
-        wsprintfW(buf, L"%d fps   %d 帧   %d x %d",
-                  g_fps, g_frames, g_sys.width, g_sys.height);
-        draw_text(dc, 8, 1, buf, C_ACCENT);
-
-        {
-            const WCHAR *rt = L"已连接车机";
-            SIZE sz;
-            if (GetTextExtentPoint32W(dc, rt, (int)wcslen(rt), &sz))
-                draw_text(dc, rc->right - sz.cx - 8, 1, rt, C_DIM);
-        }
-    }
+    fill_rect(dc, 0, 0, rc->right, 20, RGB(0, 0, 0));
+    wsprintfW(buf, L"%d fps  %d frames  %dx%d",
+              g_fps, g_frames, g_disp.sw, g_disp.sh);
+    draw_text_xy(dc, 8, 2, buf, C_ACCENT);
 }
 
 /* ---------------------------------------------------------------- 触摸回传 */
@@ -398,46 +322,107 @@ static void on_state(void *user, const char *text)
 static DWORD WINAPI worker(LPVOID param)
 {
     int  attempt = 0;
+    int  localPort = 0;
+    char reason[256];
     (void)param;
+
+    /* ⚠ 日志必须在工作线程里打开：往 U 盘写会把 WriteFile 卡住，
+     *   若跑在主线程，窗口一次都画不出来（viewer.c 里踩过）。 */
+    if (cl_log_open() != 0)
+        set_status(L"Log file unavailable, continue");
+    else
+        cl_log("   日志文件: %s", cl_log_path());
 
     report_collect(&g_sys);
     if (g_hwnd) PostMessageW(g_hwnd, WM_APP_INFO, 0, 0);
 
-    set_step(0, 2);   /* USB 假定已连（本程序由用户手动启动） */
+    cl_log("=== 启动 ===");
+    cl_log("屏幕 %dx%d 色深 %d", g_sys.width, g_sys.height, g_sys.bpp);
+    cl_log("系统 WinCE %d.%d build %d", g_sys.osMajor, g_sys.osMinor, g_sys.osBuild);
+    cl_log("CPU %s  内存 %dMB", g_sys.cpu, g_sys.memMB);
 
-    for (attempt = 0; attempt < 100000 && !g_quit; attempt++) {
+    set_step(0, 1);
+
+    /* ---- 第一步：ADB 握手 + 端口转发 ----
+     * 这一步才会让手机弹出「允许 USB 调试」。
+     * r  port 8848 映射到车机本地的某个端口。 */
+    while (!g_quit) {
+        static const char *svc[1] = { "tcp:8848" };
+        unsigned short ports[1];
+        int rc;
+
+        set_status(L"Opening USB channel ...");
+        set_step(1, 1);
+        reason[0] = 0;
+
+        cl_log("请求 ADB 端口转发 tcp:8848 ...");
+        rc = adbp_start(svc, 1, ports, reason, (int)sizeof(reason));
+
+        if (rc == 0) {
+            localPort = ports[0];
+            set_step(0, 2);
+            set_step(1, 2);
+            cl_log("ADB 已就绪，本地转发端口 = %d", localPort);
+            break;
+        }
+
+        cl_log("ADB 未就绪（%d）：%s", rc, reason);
+        set_step(1, 3);
+        {
+            WCHAR w[160];
+            MultiByteToWideChar(CP_ACP, 0, reason[0] ? reason : "等待手机授权", -1, w, 159);
+            w[159] = 0;
+            set_status(w);
+        }
+        Sleep(1500);
+        attempt++;
+        if (attempt > 600) { cl_log("等待超时"); break; }
+    }
+
+    /* ---- 第二步：拉 MJPEG ---- */
+    attempt = 0;
+    while (!g_quit && localPort > 0) {
         SYSINFO si;
 
-        set_status(attempt == 0 ? L"正在启动画面服务 ..." : L"重新连接画面服务 ...");
+        set_status(attempt == 0 ? L"Starting video service ..." : L"Reconnecting video service ...");
         set_step(2, 1);
 
-        /* 每轮都试着上报一次车机信息：手机端靠它点亮开始按钮 */
+        /* 报到：手机收到就知道车机连上了，把开始按钮点亮 */
         report_collect(&si);
-        if (report_send("127.0.0.1", 8848, &si) == 0) {
-            set_step(1, 2);
+        if (report_send("127.0.0.1", localPort, &si) == 0) {
             set_step(2, 2);
+            cl_log("车机信息已上报");
+        } else {
+            cl_log("车机信息上报失败（端口 %d）", localPort);
         }
 
         g_mjpeg = 0;
-        if (mjpeg_open(&g_mjpeg, "127.0.0.1", 8848,
+        if (mjpeg_open(&g_mjpeg, "127.0.0.1", localPort,
                        on_frame, on_state, 0) == 0) {
             g_connected = 1;
+            cl_log("MJPEG 已连接");
             if (g_hwnd) InvalidateRect(g_hwnd, 0, FALSE);
 
             while (!g_quit) {
                 int rc = mjpeg_poll(g_mjpeg, 300);
-                if (rc < 0) break;
+                if (rc < 0) { cl_log("MJPEG 断开 rc=%d", rc); break; }
             }
 
             g_connected = 0;
             mjpeg_close(g_mjpeg);
             g_mjpeg = 0;
             if (g_hwnd) InvalidateRect(g_hwnd, 0, FALSE);
+        } else {
+            cl_log("MJPEG 连接失败（端口 %d）", localPort);
         }
 
         Sleep(1200);
+        attempt++;
+        if (attempt > 500) break;
     }
 
+    cl_log("=== 线程结束 ===");
+    cl_log_close();
     return 0;
 }
 
@@ -544,6 +529,8 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR cmd, int show)
     (void)hPrev; (void)cmd; (void)show;
 
     WSAStartup(MAKEWORD(2, 2), &wsa);
+
+
 
     sw = GetSystemMetrics(SM_CXSCREEN);
     sh = GetSystemMetrics(SM_CYSCREEN);
