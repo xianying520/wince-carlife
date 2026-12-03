@@ -27,9 +27,12 @@
  * 在某些 ABI 下同样会传错）。
  *
  * 这两个函数在 coredll / crt 里都有导出，只是头文件没暴露原型。 */
-#ifndef ADBP_HOST_TEST
-/* 只在车机形态补：桌面（-DADBP_HOST_TEST）的 glibc 头里已经有了，
- * 重复声明会因 size_t 类型不同而报 conflicting types。 */
+/* ⚠ 只在真正编到 WinCE 时才补这两个原型。
+ *   原来判的是 #ifndef ADBP_HOST_TEST，但 CI 的 host 测试那一步没定义这个宏，
+ *   于是 glibc 的 <string.h> 和这里的 unsigned int 形参打架，
+ *   报 conflicting types for 'memmove'。
+ *   改成按平台判断后，无论调用方有没有定义测试宏都安全。 */
+#if defined(UNDER_CE) || defined(_WIN32_WCE)
 void *memmove(void *dst, const void *src, unsigned int n);
 char  *strstr(const char *haystack, const char *needle);
 #endif
