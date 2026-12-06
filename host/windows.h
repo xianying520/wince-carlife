@@ -28,6 +28,23 @@ typedef long LONG;
 #ifndef FILE_ATTRIBUTE_NORMAL
 #define FILE_ATTRIBUTE_NORMAL 0x00000080
 #endif
+/* 写路径用到的 Win32 错误码（host 兼容层原来没有） */
+#ifndef ERROR_WRITE_FAULT
+#define ERROR_WRITE_FAULT  29
+#endif
+#ifndef ERROR_TIMEOUT
+#define ERROR_TIMEOUT      1460
+#endif
+#ifndef ERROR_IO_PENDING
+#define ERROR_IO_PENDING   997
+#endif
+#ifndef WAIT_OBJECT_0
+#define WAIT_OBJECT_0      0
+#endif
+#ifndef WAIT_TIMEOUT
+#define WAIT_TIMEOUT       258
+#endif
+
 #ifndef MAX_PATH
 #define MAX_PATH 260
 #endif
