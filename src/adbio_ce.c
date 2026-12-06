@@ -679,43 +679,43 @@ static int ce_write(void *ctx, const unsigned char *buf, int len)
         }
         /* ★★ 写也必须用 OVERLAPPED。
          *
-         *   设备是按 FILE_FLAG_OVERLAPPED 打开的，此时 WriteFile 传 NULL
-         *   会直接 ERROR_INVALID_PARAMETER —— 这正是上一版「一启用异步就
-         *   连握手都过不去」的原因。
-         *   现在读写都用各自的事件，而且写带 3 秒上限：
-         *   驱动收不下时不会像以前那样一卡 1.3 秒还没结果。 */
+         *   设备是按 FILE_FLAG_OVERLAPPED 打开的，WriteFile 传 NULL 会
+         *   ERROR_INVALID_PARAMETER —— 这正是上一版「一启用异步连握手都过不去」
+         *   的原因。现在写也带事件，并且有 3 秒上限，不会一卡 1.3 秒没结果。
+         *
+         *   host 测试环境（-DCL_HOST_TEST）里没有 CancelIo / SetLastError，
+         *   也不需要模拟异步，所以那半边走同步路径。 */
         DWORD wOk = 0;
         BOOL wRet;
+#if defined(CL_HAVE_OVERLAPPED) && !defined(CL_HOST_TEST)
         {
             OVERLAPPED wov;
             if (g_wev == NULL) g_wev = CreateEventW(NULL, TRUE, FALSE, NULL);
-            if (g_wev != NULL) {
-                memset(&wov, 0, sizeof(wov));
-                wov.hEvent = g_wev;
-                ResetEvent(g_wev);
-                wRet = WriteFile(wh, (LPVOID)(buf + sent), (DWORD)(len - sent), &wOk, &wov);
-                if (!wRet && GetLastError() == ERROR_IO_PENDING) {
-                    if (WaitForSingleObject(g_wev, 3000) == WAIT_OBJECT_0) {
-                        wOk = (DWORD)wov.InternalHigh;   /* 没有 GetOverlappedResult，直接读 */
-                        wRet = TRUE;
-                    } else {
-                        PFN_CANCELIO fn = get_cancelio();
-                        if (fn) fn(wh);
-                        SetLastError(ERROR_TIMEOUT);
-                        wRet = FALSE;
-                    }
+            memset(&wov, 0, sizeof(wov));
+            wov.hEvent = g_wev;
+            ResetEvent(g_wev);
+            wRet = WriteFile(wh, (LPVOID)(buf + sent), (DWORD)(len - sent), &wOk, &wov);
+            if (!wRet && GetLastError() == ERROR_IO_PENDING) {
+                if (WaitForSingleObject(g_wev, 3000) == WAIT_OBJECT_0) {
+                    wOk  = (DWORD)wov.InternalHigh;   /* 没有 GetOverlappedResult */
+                    wRet = TRUE;
+                } else {
+                    PFN_CANCELIO fn = get_cancelio();
+                    if (fn) fn(wh);
+                    SetLastError(0x05AAu);            /* ERROR_TIMEOUT */
+                    wRet = FALSE;
                 }
-            } else {
-                wRet = WriteFile(wh, (LPVOID)(buf + sent), (DWORD)(len - sent), &wOk, NULL);
             }
         }
+#else
+        wRet = WriteFile(wh, (LPVOID)(buf + sent), (DWORD)(len - sent), &wOk, NULL);
+#endif
         if (!wRet || wOk == 0) {
             DWORD e = wRet ? ERROR_WRITE_FAULT : GetLastError();
             g_last_err = e;
             g_err_write++;
             if (err_is_fatal(e)) { g_fatal = 1; break; }
-            /* 非致命：驱动暂时收不下，歇一下再试（不放弃）*/
-            if (++idle > 200) break;        /* 约 1 秒还没进展才算真失败 */
+            if (++idle > 200) break;
             Sleep(5);
             continue;
         }
