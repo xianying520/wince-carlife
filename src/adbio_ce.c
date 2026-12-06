@@ -921,7 +921,16 @@ int adbio_ce_open(WCHAR *out_name, int name_cap, char *reason, int reason_cap)
          *   没数据 200ms 就返回，主循环能继续干活，不会再卡死。
          *
          *   如果实机出现「读设备失败 / 挂起堆积」，把这里改回 0 即可。 */
-        ov = 1;   /* 启用异步：写之前才能撤销挂起的读 */
+        /* ⚠ 必须用同步（ov = 0）。
+         *
+         *   试过启用异步：设备确实接受 FILE_FLAG_OVERLAPPED 打开，
+         *   但第一次读就返回错误 6（ERROR_INVALID_HANDLE）——
+         *   实机日志：
+         *     ADB: 设备打开方式 = 重叠 I/O
+         *     [握手] 读设备失败 ... 最后错误:6
+         *   连 CNXN 的应答都读不到，手机自然不弹授权框。
+         *   这颗 coredll 的异步支持是残缺的，这条路封死。 */
+        ov = 0;
 #endif
         if (ov == 0)
             h = CreateFileW(g_cands[i], GENERIC_READ | GENERIC_WRITE,
