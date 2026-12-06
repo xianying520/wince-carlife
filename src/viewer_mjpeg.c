@@ -368,6 +368,23 @@ static int snap_fetch(int port, unsigned char *buf, int cap, int *jpgLen)
     closesocket(s);
 
     if (hdrEnd <= 0) {
+        /* ★ 没收到 HTTP 头，但可能整张 JPEG 已经到了。
+         *
+         *   实机日志：
+         *     [57.947] 下行 14880 字节 · recv 1 次 14880
+         *     [59.978] 快照失败 rc=-4
+         *   14880 正好是一张 JPEG 的大小 —— 说明图片数据完整到达，
+         *   丢的只是前面 100 多字节的响应头（ADB 转发第一包丢了）。
+         *
+         *   与其为了一个头继续折腾转发层，不如直接认 JPEG：
+         *   以 FFD8 开头、以 FFD9 结尾就是一张完整图，拿来就能解码。 */
+        if (got >= 4 && buf[0] == 0xFF && buf[1] == 0xD8
+                && buf[got - 2] == 0xFF && buf[got - 1] == 0xD9) {
+            static int dbg2;
+            if (dbg2 < 5) { dbg2++; cl_log("快照: 无 HTTP 头，但拿到完整 JPEG %d 字节", got); }
+            *jpgLen = got;
+            return 0;
+        }
         static int dbg;
         if (dbg < 8) {
             dbg++;
