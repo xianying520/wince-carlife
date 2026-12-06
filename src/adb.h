@@ -56,6 +56,18 @@ typedef struct {
     int  rx_len;            /* 已缓存字节数 */
     int  rx_head;           /* 已取走的位置 */
     int  closed;            /* 对端关了这条通道 */
+
+    /* ★ 关闭后的冷却期（毫秒时间戳）。
+     *
+     *   原来 adb_close_chan 发完 CLSE 就立刻 memset 释放槽位，
+     *   而 adbd 的 CLSE 响应还在 USB 上飞。新连接一旦复用这个槽位，
+     *   旧响应就会被当成新通道的消息 —— 现场日志：
+     *     ADB: 忽略 CLSE（a1=1 a0=3）—— 与通道 remote_id=2 不符
+     *   数据串线，一帧之后再也解不出东西。
+     *
+     *   现在关闭时只标记 closing 并记下可复用时刻，到点才真正释放。 */
+    int  closing;           /* 1 = 已发 CLSE，等冷却 */
+    unsigned long reuse_ms; /* 到这个时刻之后才允许复用 */
 } ADB_CHAN;
 
 typedef struct {
@@ -150,6 +162,7 @@ int  adb_find_carlife_pkg(const char *pm_output, char *out, int cap);
 
 /* 主动关掉一条通道（本地连接断开时调用） */
 int  adb_close_chan(ADB *a, int chan);
+void adb_reap_closing(ADB *a);
 
 /* 用 SYNC 服务把文件推到手机（ADB 的文件传输协议）。
  * 为什么需要：这台车上真正能用的实现（CECarLife.exe）靠它把 bdsc
