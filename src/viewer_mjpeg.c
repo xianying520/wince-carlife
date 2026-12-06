@@ -367,7 +367,14 @@ static int snap_fetch(int port, unsigned char *buf, int cap, int *jpgLen)
     }
     closesocket(s);
 
-    if (hdrEnd <= 0) return -4;
+    if (hdrEnd <= 0) {
+        static int dbg;
+        if (dbg < 8) {
+            dbg++;
+            cl_log("快照: 连接成功但只收到 %d 字节，没有 HTTP 头", got);
+        }
+        return -4;
+    }
     if (need <= 0)   return -5;
     if (got - hdrEnd < need) return -6;
 
@@ -631,6 +638,8 @@ static DWORD WINAPI worker(LPVOID param)
                     wcscpy(g_reason, L"Phone has no frame yet (CarLife not streaming?)");
                 } else if (rc == -1 || rc == -2 || rc == -3) {
                     wcscpy(g_reason, L"Snapshot connect failed - is phone app open?");
+                } else if (rc == -4) {
+                    wcscpy(g_reason, L"No HTTP response - phone closed the connection");
                 } else {
                     wsprintfW(g_reason, L"Snapshot failed (code %d)", rc);
                 }
