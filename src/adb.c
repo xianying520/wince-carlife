@@ -1,4 +1,7 @@
 /* adb.c — 见 adb.h 的说明。 */
+#if defined(CL_HOST_TEST) || defined(ADBP_HOST_TEST)
+#  include "clhost.h"      /* 电脑上跑测试：GetTickCount 等由它提供 */
+#endif
 #include "adb.h"
 
 /* 主机测试（-DADBP_HOST_TEST）里没有 cllog.c，诊断日志宏化为空。
@@ -711,6 +714,7 @@ int adb_open_begin(ADB *a, const char *service)
     char svc[512];
 
     if (!a || !service) return -2;
+    adb_reap_closing(a);
     for (i = 0; i < ADB_MAX_CHAN; i++)
         if (!a->ch[i].used) { idx = i; break; }
     if (idx < 0) return -2;                 /* 通道表满 */
@@ -1183,8 +1187,26 @@ int adb_close_chan(ADB *a, int chan)
 
     if (g_rx[chan - 1]) { free(g_rx[chan - 1]); g_rx[chan - 1] = 0; }
     g_rxcap[chan - 1] = 0;
-    memset(c, 0, sizeof(*c));
+    c->rx_len = 0;
+    c->rx_head = 0;
+
+    /* 不立刻 memset：CLSE 响应还在路上，槽位立刻复用会导致旧消息串到新通道 */
+    c->closing  = 1;
+    c->used     = 1;
+    c->reuse_ms = GetTickCount() + 600;
     return 0;
+}
+
+void adb_reap_closing(ADB *a)
+{
+    int i;
+    if (!a) return;
+    for (i = 0; i < ADB_MAX_CHAN; i++) {
+        ADB_CHAN *c = &a->ch[i];
+        if (c->used && c->closing && GetTickCount() >= c->reuse_ms) {
+            memset(c, 0, sizeof(*c));
+        }
+    }
 }
 
 int adb_recv(ADB *a, int chan, unsigned char *out, int cap)
@@ -1195,7 +1217,7 @@ int adb_recv(ADB *a, int chan, unsigned char *out, int cap)
     if (chan < 1 || chan > ADB_MAX_CHAN)
         return -2;
     c = &a->ch[chan - 1];
-    if (!c->used)
+    if (!c->used || c->closing)
         return -2;
     if (c->closed && c->rx_head >= c->rx_len)
         return -1;                              /* 已关且没剩数据 */
