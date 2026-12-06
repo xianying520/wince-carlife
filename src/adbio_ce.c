@@ -711,7 +711,7 @@ static int ce_write(void *ctx, const unsigned char *buf, int len)
         wRet = WriteFile(wh, (LPVOID)(buf + sent), (DWORD)(len - sent), &wOk, NULL);
 #endif
         if (!wRet || wOk == 0) {
-            DWORD e = wRet ? ERROR_WRITE_FAULT : GetLastError();
+            DWORD e = wRet ? 29u : GetLastError();   /* 29 = ERROR_WRITE_FAULT */
             g_last_err = e;
             g_err_write++;
             if (err_is_fatal(e)) { g_fatal = 1; break; }
