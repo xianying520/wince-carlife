@@ -72,6 +72,7 @@ static volatile LONG g_read_pending;
 /* 1 = 有线程要写，读线程必须先让路（见 ce_write 里的说明）。 */
 static volatile LONG g_write_wanted;
 static HANDLE g_rdev;   /* 读用的重叠事件（懒创建）*/
+static HANDLE g_wev;    /* 写用的重叠事件（懒创建）*/
 
 static WCHAR  g_name[64];
 
@@ -676,8 +677,40 @@ static int ce_write(void *ctx, const unsigned char *buf, int len)
             if (nwlog < 24) { nwlog++; cl_log("ADB: 即将 WriteFile %d 字节（句柄=%s）",
                                               len - sent, (wh == g_hw) ? "写专用" : "读句柄"); }
         }
-        if (!WriteFile(wh, (LPVOID)(buf + sent), (DWORD)(len - sent), &w, NULL)) {
-            DWORD e = GetLastError();
+        /* ★★ 写也必须用 OVERLAPPED。
+         *
+         *   设备是按 FILE_FLAG_OVERLAPPED 打开的，此时 WriteFile 传 NULL
+         *   会直接 ERROR_INVALID_PARAMETER —— 这正是上一版「一启用异步就
+         *   连握手都过不去」的原因。
+         *   现在读写都用各自的事件，而且写带 3 秒上限：
+         *   驱动收不下时不会像以前那样一卡 1.3 秒还没结果。 */
+        DWORD wOk = 0;
+        BOOL wRet;
+        {
+            OVERLAPPED wov;
+            if (g_wev == NULL) g_wev = CreateEventW(NULL, TRUE, FALSE, NULL);
+            if (g_wev != NULL) {
+                memset(&wov, 0, sizeof(wov));
+                wov.hEvent = g_wev;
+                ResetEvent(g_wev);
+                wRet = WriteFile(wh, (LPVOID)(buf + sent), (DWORD)(len - sent), &wOk, &wov);
+                if (!wRet && GetLastError() == ERROR_IO_PENDING) {
+                    if (WaitForSingleObject(g_wev, 3000) == WAIT_OBJECT_0) {
+                        wOk = (DWORD)wov.InternalHigh;   /* 没有 GetOverlappedResult，直接读 */
+                        wRet = TRUE;
+                    } else {
+                        PFN_CANCELIO fn = get_cancelio();
+                        if (fn) fn(wh);
+                        SetLastError(ERROR_TIMEOUT);
+                        wRet = FALSE;
+                    }
+                }
+            } else {
+                wRet = WriteFile(wh, (LPVOID)(buf + sent), (DWORD)(len - sent), &wOk, NULL);
+            }
+        }
+        if (!wRet || wOk == 0) {
+            DWORD e = wRet ? ERROR_WRITE_FAULT : GetLastError();
             g_last_err = e;
             g_err_write++;
             if (err_is_fatal(e)) { g_fatal = 1; break; }
@@ -686,6 +719,7 @@ static int ce_write(void *ctx, const unsigned char *buf, int len)
             Sleep(5);
             continue;
         }
+        w = wOk;                        /* 真正的写入字节数在 wOk 里 */
         if (w == 0) {
             g_wr_zero++;
             if (++idle > 200) break;
@@ -887,7 +921,7 @@ int adbio_ce_open(WCHAR *out_name, int name_cap, char *reason, int reason_cap)
          *   没数据 200ms 就返回，主循环能继续干活，不会再卡死。
          *
          *   如果实机出现「读设备失败 / 挂起堆积」，把这里改回 0 即可。 */
-        ov = 0;
+        ov = 1;   /* 启用异步：写之前才能撤销挂起的读 */
 #endif
         if (ov == 0)
             h = CreateFileW(g_cands[i], GENERIC_READ | GENERIC_WRITE,
