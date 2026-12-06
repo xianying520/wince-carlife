@@ -78,3 +78,16 @@ static inline LONG InterlockedIncrement(volatile LONG *p)
 static inline LONG InterlockedDecrement(volatile LONG *p)
 { return __sync_sub_and_fetch(p, 1); }
 #endif
+
+/* GetTickCount：Win32 的毫秒计时。POSIX 用 monotonic clock 等价实现，
+ * 通道冷却、帧间隔这些都依赖它。 */
+#ifndef CLHOST_GETTICK
+#define CLHOST_GETTICK
+#include <time.h>
+static inline unsigned long GetTickCount(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (unsigned long)(ts.tv_sec * 1000u + ts.tv_nsec / 1000000u);
+}
+#endif
