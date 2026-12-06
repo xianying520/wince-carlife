@@ -487,6 +487,7 @@ static void handle_touch(int hwndW, int hwndH, int sx, int sy, const char *actio
 static void on_frame(void *user, const unsigned char *jpg, int len)
 {
     nj_result_t r;
+    DWORD t0 = GetTickCount();
     (void)user;
 
     r = njDecode(jpg, len);
@@ -514,6 +515,17 @@ static void on_frame(void *user, const unsigned char *jpg, int len)
     g_frames++;
     g_fpsCount++;
     g_have_frame = 1;
+
+    /* 打印解码耗时：这个回调跑在读取循环里，
+     * 它一慢数据就取不出来（表现为 push 212992 / flush 65536）。 */
+    {
+        static DWORD sumMs; static int cnt;
+        sumMs += GetTickCount() - t0; cnt++;
+        if (cnt >= 5) {
+            cl_log("解码 %d 帧，平均 %d ms/帧（%d 字节）", cnt, (int)(sumMs / cnt), len);
+            sumMs = 0; cnt = 0;
+        }
+    }
 
     if (g_hwnd) PostMessageW(g_hwnd, WM_APP_FRAME, 0, 0);
 }
