@@ -620,81 +620,87 @@ static DWORD WINAPI worker(LPVOID param)
         if (attempt > 600) { cl_log("等待超时"); break; }
     }
 
-    /* ---- 第二步：MJPEG 长连接 ----
+    /* ---- 第二步：低频快照轮询 ----
      *
-     * 为什么从「短连接快照」改回长连接：
-     *   快照模式每次新建 TCP 连，转发器就要新开一条 ADB 通道。
-     *   实机日志暴露出后果：
-     *     [46.609] ADB: 忽略 CLSE（a1=1 a0=3）—— 与通道 remote_id=2 不符
-     *     [72.016] recv 9 次 126495 字节 但「已收 1 帧」
-     *   通道被复用/错位，数据串到别的通道上，只能解出第一帧。
-     *   ADB 转发本质是一对一的，短连接对它不友好。
+     * 为什么是快照、而且是低频：
      *
-     *   长连接之前撑不住，是因为手机按 30fps 推流（约 600KB/s）
-     *   而车机读得慢，积压撞满 1MB 缓冲。现在帧率已降到 8fps，
-     *   实测下行只有 3KB/s 左右，长连接完全扛得住。 */
+     *   这台车机的 ADB 驱动【不能同时读写同一个句柄】（adbio_ce.c 实测结论）。
+     *   而 ADB 协议要求每收一个 WRTE 就回一个 OKAY ——
+     *   长连接要「持续读 + 持续确认」，这两件事必然互相卡死：
+     *     [53.295] 写设备 0/24 字节，耗时 1360 毫秒（驱动收不下）
+     *
+     *   快照模式每次只做一轮「写请求 → 读响应 → 回 OKAY」，
+     *   读写是交替的、不是并发的，正好绕开这个限制。
+     *
+     *   之前快照失败是因为间隔只有几十毫秒，ADB 通道来不及回收：
+     *     ADB: 忽略 CLSE（a1=1 a0=3）—— 与通道 remote_id=2 不符
+     *   通道号错乱，数据串到别的通道上，只解得出第一帧。
+     *
+     *   现在把间隔拉到 1000ms（1fps）：通道有充足时间走完
+     *   「开 → 传 → CLSE → 回收」整个周期。 */
     attempt = 0;
-    while (!g_quit && localPort > 0) {
-        int rcOpen;
+    {
+        static unsigned char jbuf[256 * 1024];
+        int frames = 0;
+        DWORD tStat = GetTickCount();
 
-        set_status(attempt == 0 ? L"Starting video service ..." : L"Reconnecting video service ...");
-        set_step(2, 1);
+        while (!g_quit && localPort > 0) {
+            int jlen = 0;
+            int rc;
+            DWORD t0 = GetTickCount();
 
-        /* 报到只发一次 */
-        if (!g_reported) {
-            SYSINFO si;
-            report_collect(&si);
-            if (report_send("127.0.0.1", localPort, &si) == 0) {
-                g_reported = 1;
-                cl_log("车机信息已上报");
-            }
-        }
+            set_status(L"Receiving frames ...");
+            set_step(2, 1);
 
-        rcOpen = mjpeg_open(&g_mjpeg, "127.0.0.1", localPort,
-                            on_frame, on_state, 0);
-        if (rcOpen == 0) {
-            int idleMs = 0;
-            g_connected = 1;
-            g_reason[0] = 0;
-            set_step(2, 2);
-            cl_log("MJPEG 已连接（长连接）");
-            if (g_hwnd) InvalidateRect(g_hwnd, 0, FALSE);
-
-            while (!g_quit) {
-                int rc = mjpeg_poll(g_mjpeg, 100);
-                if (rc < 0) { cl_log("MJPEG 断开 rc=%d", rc); break; }
-                if (rc == 1) idleMs = 0;
-                else {
-                    idleMs += 100;
-                    if (idleMs > 15000) { cl_log("15 秒无新帧，重连"); break; }
+            if (!g_reported) {
+                SYSINFO si;
+                report_collect(&si);
+                if (report_send("127.0.0.1", localPort, &si) == 0) {
+                    g_reported = 1;
+                    cl_log("车机信息已上报");
                 }
             }
 
-            g_connected = 0;
-            mjpeg_close(g_mjpeg);
-            g_mjpeg = 0;
-            if (g_hwnd) InvalidateRect(g_hwnd, 0, FALSE);
-        } else {
-            set_step(2, 3);
-            if (rcOpen == -3) {
-                wcscpy(g_reason, L"Phone app not running? Open CarModeLite on phone");
-            } else if (rcOpen == -4) {
-                wcscpy(g_reason, L"Connect timeout - phone not listening on 8848");
+            rc = snap_fetch(localPort, jbuf, (int)sizeof(jbuf), &jlen);
+            if (rc == 0 && jlen > 0) {
+                set_step(2, 2);
+                on_frame(0, jbuf, jlen);
+                frames++;
+                g_connected = 1;
+                g_reason[0] = 0;
+                if ((GetTickCount() - tStat) > 3000) {
+                    tStat = GetTickCount();
+                    cl_log("快照累计 %d 帧，最近 %d 字节", frames, jlen);
+                }
+                if (g_hwnd) InvalidateRect(g_hwnd, 0, FALSE);
             } else {
-                wsprintfW(g_reason, L"Video connect failed (code %d, port %d)",
-                          rcOpen, localPort);
+                set_step(2, 3);
+                if (rc == -5) {
+                    wcscpy(g_reason, L"Phone has no frame yet (CarLife not streaming?)");
+                } else if (rc == -1 || rc == -2 || rc == -3) {
+                    wcscpy(g_reason, L"Snapshot connect failed - is phone app open?");
+                } else if (rc == -4) {
+                    wcscpy(g_reason, L"No HTTP response - phone closed the connection");
+                } else {
+                    wsprintfW(g_reason, L"Snapshot failed (code %d)", rc);
+                }
+                {
+                    static int flog;
+                    if (flog < 6) { flog++; cl_log("快照失败 rc=%d（已收 %d 帧）", rc, frames); }
+                }
+                if (g_hwnd) InvalidateRect(g_hwnd, 0, FALSE);
             }
-            cl_log("MJPEG 连接失败 rc=%d（端口 %d）", rcOpen, localPort);
-            if (g_hwnd) InvalidateRect(g_hwnd, 0, FALSE);
-        }
 
-        /* 重连退避：3 秒起，最多 10 秒 */
-        {
-            int waitMs = 3000 + (attempt > 7 ? 7 : attempt) * 1000;
-            if (waitMs > 10000) waitMs = 10000;
-            Sleep(waitMs);
+            /* 低频：1000ms 一轮。
+             * 实机日志里 CLSE 的处理有延迟（出现过「忽略 CLSE，与通道对不上」），
+             * 说明通道回收不是瞬时的。先用 1fps 保证每轮都干净，
+             * 跑稳之后再考虑提到 2fps。 */
+            {
+                DWORD cost = GetTickCount() - t0;
+                if (cost < 1000) Sleep(1000 - cost);
+            }
+            attempt++;
         }
-        attempt++;
     }
 
     cl_log("=== 工作线程结束 ===");
