@@ -697,8 +697,10 @@ static DWORD WINAPI worker(LPVOID param)
         attempt++;
     }
 
-    cl_log("=== 线程结束 ===");
-    cl_log_close();
+    cl_log("=== 工作线程结束 ===");
+    cl_log_sync();
+    /* 日志不在这里关：主线程退出时还要记「释放 ADB」那几行，
+     * 提前关掉会把最后一段诊断信息丢掉。 */
     return 0;
 }
 
@@ -853,6 +855,23 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR cmd, int show)
     g_quit = 1;
     if (g_thread) { WaitForSingleObject(g_thread, 3000); CloseHandle(g_thread); }
     if (g_mjpeg) mjpeg_close(g_mjpeg);
+
+    /* ★★★ 必须在这里把 ADB 转发栈彻底收掉。
+     *
+     *   之前只调了 WSACleanup()，adbproxy 的转发线程和 USB 设备句柄
+     *   全都留着：驱动的「关」是脏的（见 adbio_ce.c），句柄一直被占，
+     *   下次再打开就返回 110(ERROR_OPEN_FAILED) ——
+     *   现场表现就是「测一次就得重启车机才能再连」。
+     *
+     *   adbp_stop() 会停转发线程、关所有本地监听、释放 ADB 设备。 */
+    {
+        cl_log("=== 退出：释放 ADB 设备 ===");
+        adbp_stop();
+        cl_log("=== ADB 已释放 ===");
+        cl_log_sync();
+        cl_log_close();
+    }
+
     disp_free(&g_disp);
     WSACleanup();
     return 0;
