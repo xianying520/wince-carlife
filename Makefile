@@ -134,6 +134,27 @@ mjpeg: $(MJPEG_EXE)
 	@echo "==> MJPEG 版: $(MJPEG_EXE)"
 	@ls -l $(MJPEG_EXE)
 
+# ── 桌面 Windows 版（先用电脑把解码/显示/触摸验通，再上车）──────────────
+# 和车机版是同一份 viewer_mjpeg.c，只差一个 -DCARMODE_DESKTOP：
+#   · 不链接 ADB 栈（ADB1: 流驱动是 WinCE 车机独有的，桌面上没有）
+#   · 改为直连 127.0.0.1:8848 —— 由真 adb.exe 做转发：
+#         adb forward tcp:8848 tcp:8848
+#   · 加一个 Esc 退出键（车机上不需要，桌面上没有它就只能去任务管理器杀）
+DESK_CC    ?= x86_64-w64-mingw32-gcc
+DESKTOP_EXE := $(BUILD)/CarModeLiteDesktop.exe
+DESK_SRC   := src/viewer_mjpeg.c src/mjpeg.c src/report.c src/display.c \
+              src/cllog.c src/third_party/nanojpeg.c
+
+.PHONY: desktop
+desktop: $(DESKTOP_EXE)
+	@echo "==> 桌面版: $(DESKTOP_EXE)"
+	@ls -l $(DESKTOP_EXE)
+
+$(DESKTOP_EXE): $(DESK_SRC) | $(BUILD)
+	$(DESK_CC) -Os -Wall -DCARMODE_DESKTOP -DUNICODE -D_UNICODE \
+	  -DWIN32_LEAN_AND_MEAN -Isrc -o $@ $(DESK_SRC) \
+	  -mwindows -lws2_32 -lgdi32 -luser32
+
 MJPEG_OBJS := $(BUILD)/viewer_mjpeg.o $(BUILD)/mjpeg.o $(BUILD)/report.o \
               $(BUILD)/display.o $(BUILD)/nanojpeg.o $(BUILD)/adbproxy.o \
               $(BUILD)/adb.o $(BUILD)/adbio_ce.o $(BUILD)/cllog.o \

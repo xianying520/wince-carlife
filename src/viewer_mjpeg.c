@@ -21,9 +21,15 @@
 #include <stdlib.h>
 
 #include "mjpeg.h"
+/* ⚠ 桌面版（CARMODE_DESKTOP）不链接 ADB 栈 —— ADB1: 这颗流驱动是 WinCE 车机
+ * 独有的，桌面 Windows 上不存在。桌面测试改用真 adb.exe 做转发：
+ *     adb forward tcp:8848 tcp:8848
+ * 之后手机上的 8848 就是本机的 127.0.0.1:8848，程序直接连它。 */
+#ifndef CARMODE_DESKTOP
 #include "adbproxy.h"
-#include "cllog.h"
 #include "adbio_ce.h"
+#endif
+#include "cllog.h"
 #include "report.h"
 #include "display.h"
 #include "third_party/nanojpeg.h"
@@ -550,7 +556,13 @@ static void on_state(void *user, const char *text)
     WCHAR w[128];
     (void)user;
     if (!text) return;
-    MultiByteToWideChar(CP_ACP, 0, text, -1, w, 127);
+    /* ⚠ 这里必须按 UTF-8 转，不能用 CP_ACP。
+     *   源码里的中文字面量是 UTF-8 字节（Linux/CI 上编的），而 CP_ACP 是系统
+     *   代码页（中文 Windows/车机 = 936）。按 936 去解 UTF-8 字节，
+     *   出来就是一串方块 —— 桌面版上那条「已连接，等待画面 …」一直显示成
+     *   ▓▓▓▓▓ 就是这个原因。真机上车机字体本来也没有中文字形，
+     *   所以那边看到的也是方块，一直没人发现是转换写错了。 */
+    MultiByteToWideChar(CP_UTF8, 0, text, -1, w, 127);
     w[127] = 0;
     set_status(w);
 }
@@ -579,6 +591,32 @@ static DWORD WINAPI worker(LPVOID param)
 
     set_step(0, 1);
 
+#ifdef CARMODE_DESKTOP
+    /* ---- 桌面版：不走 ADB，直接连一个已经转发好的本地端口 ----
+     *
+     * 车机上我们用自己实现的 ADB host（ADB1: 流驱动）把手机 8848 搬到本机；
+     * 桌面 Windows 没有那颗驱动，改由 **真 adb.exe** 做同样的事：
+     *
+     *     adb forward tcp:8848 tcp:8848
+     *
+     * 于是手机上的 8848 就等于本机的 127.0.0.1:8848 —— 程序下面这段代码
+     * 一行都不用改，因为它本来就只是"连本机端口、取 /snapshot"。
+     * 端口可以用环境变量 CARMODE_PORT 覆盖（默认 8848）。
+     *
+     * 这一步的意义：**先把解码/显示/触摸这条链在电脑上验通**，
+     * 再去掉车里那颗驱动的不确定性。 */
+    {
+        char *ps = getenv("CARMODE_PORT");
+        int p = (ps && atoi(ps) > 0) ? atoi(ps) : 8848;
+        localPort = p;
+        g_forwardPort = p;
+        set_step(0, 2);
+        set_step(1, 2);
+        g_reason[0] = 0;
+        cl_log("桌面版：直连 127.0.0.1:%d（由 adb.exe forward 提供）", p);
+        set_status(L"TCP 127.0.0.1:8848 (desktop)");
+    }
+#else
     /* ---- 第一步：ADB 握手 + 端口转发 ----
      * 这一步才会让手机弹出「允许 USB 调试」。
      * r  port 8848 映射到车机本地的某个端口。 */
@@ -635,6 +673,7 @@ static DWORD WINAPI worker(LPVOID param)
         attempt++;
         if (attempt > 600) { cl_log("等待超时"); break; }
     }
+#endif /* CARMODE_DESKTOP */
 
     /* ---- 第二步：低频快照轮询 ----
      *
@@ -822,6 +861,19 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         DestroyWindow(h);
         return 0;
 
+#ifdef CARMODE_DESKTOP
+    /* 桌面测试专用：按 Esc 退出。
+     * 车机上不需要（会退出投屏），而且那颗驱动上没有键盘。
+     * 桌面版是去标题栏的全屏窗口，没有 Esc 就只能去任务管理器里杀。 */
+    case WM_KEYDOWN:
+        if (wp == VK_ESCAPE) {
+            g_quit = 1;
+            DestroyWindow(h);
+            return 0;
+        }
+        return 0;
+#endif
+
     case WM_DESTROY:
         g_quit = 1;
         KillTimer(h, TIMER_POLL);
@@ -831,7 +883,11 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     return DefWindowProcW(h, m, wp, lp);
 }
 
+#ifdef CARMODE_DESKTOP
+int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR cmd, int show)
+#else
 int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR cmd, int show)
+#endif
 {
     WNDCLASSW wc;
     MSG msg;
@@ -888,8 +944,10 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR cmd, int show)
      *   adbp_stop() 会停转发线程、关所有本地监听、释放 ADB 设备。 */
     {
         cl_log("=== 退出：释放 ADB 设备 ===");
+#ifndef CARMODE_DESKTOP
         adbp_stop();
-        cl_log("=== ADB 已释放 ===");
+#endif
+        cl_log("=== 退出完成 ===");
         cl_log_sync();
         cl_log_close();
     }

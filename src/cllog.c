@@ -401,12 +401,21 @@ int cl_log_open(void)
      *
      *   空串 = exe 自己所在目录（也就是 U 盘），放到最后兜底。 */
     static const WCHAR *cand[] = {
+#ifdef CARMODE_DESKTOP
+        /* 桌面联调：日志就放在 exe 旁边，最省事。
+         * （原来的顺序是给车机排的：车机内部存储优先、U 盘兜底；
+         *   桌面上 \iNAND 之类都不存在，会一路掉到盘根，日志跑到 D:\ 下面，
+         *   找起来很费劲。） */
+        L"",
+        L"\\"
+#else
         L"\\iNAND",
         L"\\Residentflash2",
         L"\\SDMEM",
         L"\\",
         L"",                 /* 空串 = exe 目录（U 盘），兜底 */
         L"\\Windows"
+#endif
     };
     WCHAR mod[MAX_PATH];
     WCHAR exedir[MAX_PATH];
