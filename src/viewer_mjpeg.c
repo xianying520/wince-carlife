@@ -466,6 +466,245 @@ static int touch_post(const char *action, double nx, double ny)
     return 0;
 }
 
+/* ================================================================
+ * 桌面版：自己把 ADB 这一段做掉
+ *
+ * 需求是「一个 exe，插上手机就能看画面，全程不需要网络」。
+ * 车机上这一段是我们自己写的 ADB host（ADB1: 流驱动）；桌面上没有那颗驱动，
+ * 于是改成【由本程序驱动 adb.exe 完成同样的事】：
+ *
+ *     adb devices                     → 确认手机在、且已授权
+ *     adb forward tcp:8848 tcp:8848   → 把手机的 127.0.0.1:8848 搬到本机
+ *     （之后就是普通的 HTTP 取帧，和车机版同一份代码）
+ *
+ * adb.exe 的查找顺序：exe 同目录 → exe\platform-tools → PATH。
+ * 所以绿色包里把 adb.exe 和本程序放一起就行，用户只需要双击。
+ * ================================================================ */
+#ifdef CARMODE_DESKTOP
+
+/* 找 adb.exe。找到返回 1 并写宽字符路径；找不到返回 0。 */
+static int desktop_find_adb(WCHAR *out, int cap)
+{
+    static const WCHAR *rel[] = {
+        L"adb.exe",
+        L"platform-tools\\adb.exe",
+        L"platform-tools\\platform-tools\\adb.exe"
+    };
+    WCHAR self[MAX_PATH];
+    WCHAR dir[MAX_PATH];
+    int i, k = -1, j;
+
+    if (GetModuleFileNameW(NULL, self, MAX_PATH) > 0) {
+        for (j = 0; self[j]; j++)
+            if (self[j] == L'\\') k = j;
+        if (k > 0) {
+            for (j = 0; j < k && j < MAX_PATH - 1; j++) dir[j] = self[j];
+            dir[j] = 0;
+            for (i = 0; i < (int)(sizeof(rel) / sizeof(rel[0])); i++) {
+                WCHAR p[MAX_PATH];
+                wsprintfW(p, L"%s\\%s", dir, rel[i]);
+                if (GetFileAttributesW(p) != 0xFFFFFFFFu) {
+                    lstrcpynW(out, p, cap);
+                    return 1;
+                }
+            }
+        }
+    }
+    return 0;          /* 交给 PATH 里的 adb */
+}
+
+/* 跑一条 adb 命令，把它的输出抓回来。
+ *
+ * ⚠ 不用 cmd.exe /c 包一层：实测那样拿回来的永远是空文件
+ *   （cmd 对「命令首字符是引号」有自己的去引号规则，加上 GUI 进程没有控制台，
+ *    重定向能不能建出来全看运气，而且错了没有任何提示）。
+ *   这里直接 CreateProcessW 起 adb.exe，标准输出直接给一个文件句柄，
+ *   输出就一定能拿到。 */
+static int desktop_run(const WCHAR *exe, const WCHAR *args, char *out, int cap)
+{
+    WCHAR tmp[MAX_PATH], file[MAX_PATH + 16], cmd[2048];
+    STARTUPINFOW si;
+    PROCESS_INFORMATION pi;
+    SECURITY_ATTRIBUTES sa;
+    HANDLE hf, hnul;
+    DWORD got = 0;
+    int tries;
+
+    if (out && cap > 0) out[0] = 0;
+    if (GetTempPathW(MAX_PATH, tmp) == 0) return -1;
+    wcscpy(file, tmp);
+    wcscat(file, L"carmode_adb.txt");
+
+    sa.nLength = sizeof sa;
+    sa.lpSecurityDescriptor = NULL;
+    sa.bInheritHandle = TRUE;
+    hf = CreateFileW(file, GENERIC_WRITE, FILE_SHARE_READ, &sa,
+                     CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hf == INVALID_HANDLE_VALUE) return -1;
+    hnul = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                       &sa, OPEN_EXISTING, 0, NULL);
+
+    ZeroMemory(&si, sizeof si);
+    si.cb = sizeof si;
+    si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    si.hStdOutput = hf;
+    si.hStdError  = hf;
+    si.hStdInput  = (hnul != INVALID_HANDLE_VALUE) ? hnul : hf;
+
+    wsprintfW(cmd, L"\"%s\" %s", exe, args);
+
+    ZeroMemory(&pi, sizeof pi);
+    if (!CreateProcessW(exe, cmd, NULL, NULL, TRUE, CREATE_NO_WINDOW,
+                        NULL, NULL, &si, &pi)) {
+        CloseHandle(hf);
+        if (hnul != INVALID_HANDLE_VALUE) CloseHandle(hnul);
+        return -1;
+    }
+    CloseHandle(hf);
+    if (hnul != INVALID_HANDLE_VALUE) CloseHandle(hnul);
+
+    WaitForSingleObject(pi.hProcess, 25000);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+
+    hf = CreateFileW(file, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                     OPEN_EXISTING, 0, NULL);
+    if (hf == INVALID_HANDLE_VALUE) return 0;
+    if (out && cap > 1) {
+        if (!ReadFile(hf, out, (DWORD)cap - 1, &got, NULL)) got = 0;
+        out[got] = 0;
+    }
+    CloseHandle(hf);
+    for (tries = 0; tries < 3; tries++) {
+        if (DeleteFileW(file)) break;
+        Sleep(50);
+    }
+    return (int)got;
+}
+
+/* 本机这个端口上能把一整帧取回来吗？（用来判断"转发已经通了"） */
+static int desktop_probe_frame(int port);
+
+/* 建立「手机 8848 → 本机」的转发。成功返回 0，失败把原因写进 why。 */
+static int desktop_adb_setup(int *port_out, char *why, int cap)
+{
+    WCHAR adb[MAX_PATH];
+    WCHAR cmd[1400];
+    char  out[4096];
+    int   have = desktop_find_adb(adb, MAX_PATH);
+    const WCHAR *A = have ? adb : L"adb";
+    int   i;
+
+    *port_out = 8848;
+    if (why && cap > 0) why[0] = 0;
+
+    /* ① 已经有人在转发（用户自己开过 adb forward，或者上一次没退干净）→ 直接用 */
+    if (desktop_probe_frame(8848)) {
+        cl_log("桌面版：本机 8848 已能取到帧，跳过 adb 设置");
+        return 0;
+    }
+
+    /* ② 确认 adb 本身在不在 */
+    {
+        int n = desktop_run(A, L"version", out, (int)sizeof out);
+        cl_log("adb version → 返回 %d", n);
+        if (n <= 0) {
+            if (why) snprintf(why, (size_t)cap,
+                              "找不到 adb.exe（把它放到本程序同目录即可）");
+            return -1;
+        }
+    }
+    if (!strstr(out, "Android Debug Bridge")) {
+        if (why) snprintf(why, (size_t)cap, "adb.exe 跑不起来：%s", out);
+        return -1;
+    }
+
+    /* ③ 等手机：插上、开 USB 调试、点「允许」 */
+    for (i = 0; i < 12 && !g_quit; i++) {
+        desktop_run(A, L"devices", out, (int)sizeof out);
+        if (strstr(out, "\tdevice")) break;
+        if (strstr(out, "unauthorized")) {
+            if (why) snprintf(why, (size_t)cap, "手机未授权：在手机上点「允许 USB 调试」");
+        } else {
+            if (why) snprintf(why, (size_t)cap, "没找到手机：USB 调试没开 / 线不是数据线");
+        }
+        Sleep(900);
+    }
+    if (i >= 12 || g_quit) return -1;
+
+    /* ④ 建转发（先清掉可能存在的旧转发，失败也无所谓） */
+    desktop_run(A, L"forward --remove tcp:8848", out, (int)sizeof out);
+    desktop_run(A, L"forward tcp:8848 tcp:8848", out, (int)sizeof out);
+    if (strstr(out, "error")) {
+        if (why) snprintf(why, (size_t)cap, "adb forward 失败：%s", out);
+        return -1;
+    }
+
+    /* ⑤ 验证真的能取到一帧 —— 手机端 App 没投屏时，这里就会失败 */
+    for (i = 0; i < 5 && !g_quit; i++) {
+        if (desktop_probe_frame(8848)) {
+            cl_log("桌面版：ADB 转发就绪（127.0.0.1:8848 → 手机 8848）");
+            return 0;
+        }
+        Sleep(400);
+    }
+    if (why) snprintf(why, (size_t)cap,
+                      "转发已建立，等手机出画面（App 里点「连接并投屏」即可）");
+    return 0;      /* 转发是好的，只是手机还没出画面 —— 让主循环自己重试 */
+}
+
+/* 退出时把转发收掉，免得下次插手机时端口被占 */
+static void desktop_adb_cleanup(void)
+{
+    WCHAR adb[MAX_PATH];
+    char  out[256];
+    const WCHAR *A = desktop_find_adb(adb, MAX_PATH) ? adb : L"adb";
+    desktop_run(A, L"forward --remove tcp:8848", out, (int)sizeof out);
+}
+#endif /* CARMODE_DESKTOP */
+
+/* 本机这个端口上能把一整帧取回来吗？
+ * 放在这里是因为桌面版的 adb 设置要用它；车机版不用。 */
+static int desktop_probe_frame(int port)
+{
+    SOCKET s;
+    struct sockaddr_in sa;
+    char req[128], buf[256];
+    int n, hdr = -1, got = 0, ok = 0;
+    DWORD t0;
+
+    s = socket(AF_INET, SOCK_STREAM, 0);
+    if (s == INVALID_SOCKET) return 0;
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_port = htons((unsigned short)port);
+    sa.sin_addr.s_addr = inet_addr("127.0.0.1");
+    if (connect(s, (struct sockaddr *)&sa, sizeof(sa)) != 0) { closesocket(s); return 0; }
+
+    n = snprintf(req, sizeof(req),
+                 "GET /snapshot HTTP/1.0\r\nHost: 127.0.0.1\r\n"
+                 "Connection: close\r\n\r\n");
+    if (send(s, req, n, 0) != n) { closesocket(s); return 0; }
+
+    t0 = GetTickCount();
+    while (GetTickCount() - t0 < 3000) {
+        int r = recv(s, buf + got, (int)sizeof(buf) - 1 - got, 0);
+        if (r <= 0) break;
+        got += r;
+        if (got >= (int)sizeof(buf) - 1) break;
+        buf[got] = 0;
+        if (hdr < 0) {
+            char *p = strstr(buf, "\r\n\r\n");
+            if (p) hdr = (int)(p - buf) + 4;
+        }
+        if (hdr > 0 && got - hdr > 500) { ok = 1; break; }
+    }
+    closesocket(s);
+    return ok;
+}
+
+
 /* 屏幕坐标 → 画面归一化坐标。
  * 画面按 keep-aspect 居中，letterbox 黑边上的触摸要丢掉。 */
 static void handle_touch(int hwndW, int hwndH, int sx, int sy, const char *action)
@@ -606,15 +845,35 @@ static DWORD WINAPI worker(LPVOID param)
      * 这一步的意义：**先把解码/显示/触摸这条链在电脑上验通**，
      * 再去掉车里那颗驱动的不确定性。 */
     {
-        char *ps = getenv("CARMODE_PORT");
-        int p = (ps && atoi(ps) > 0) ? atoi(ps) : 8848;
-        localPort = p;
-        g_forwardPort = p;
-        set_step(0, 2);
-        set_step(1, 2);
-        g_reason[0] = 0;
-        cl_log("桌面版：直连 127.0.0.1:%d（由 adb.exe forward 提供）", p);
-        set_status(L"TCP 127.0.0.1:8848 (desktop)");
+        int p = 8848;
+        while (!g_quit) {
+            set_status(L"Connecting phone (ADB) ...");
+            set_step(1, 1);
+            reason[0] = 0;
+            cl_log("桌面版：设置 ADB（adb devices → adb forward tcp:8848）");
+            if (desktop_adb_setup(&p, reason, (int)sizeof(reason)) == 0) {
+                localPort = p;
+                g_forwardPort = p;
+                set_step(0, 2);
+                set_step(1, 2);
+                g_reason[0] = 0;
+                cl_log("桌面版：可用，端口 = %d %s", p, reason);
+                if (reason[0])
+                    cl_log("桌面版：提示 —— %s", reason);
+                break;
+            }
+            cl_log("桌面版：ADB 未就绪 —— %s", reason);
+            {
+                WCHAR w[160];
+                MultiByteToWideChar(CP_UTF8, 0, reason, -1, w, 159);
+                w[159] = 0;
+                set_status(w);
+                wcscpy(g_reason, L"ADB not ready - check USB debugging");
+                set_step(1, 3);
+            }
+            if (g_hwnd) InvalidateRect(g_hwnd, 0, FALSE);
+            Sleep(2000);
+        }
     }
 #else
     /* ---- 第一步：ADB 握手 + 端口转发 ----
@@ -946,6 +1205,8 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR cmd, int show)
         cl_log("=== 退出：释放 ADB 设备 ===");
 #ifndef CARMODE_DESKTOP
         adbp_stop();
+#else
+        desktop_adb_cleanup();     /* 收掉 adb forward，别占着端口 */
 #endif
         cl_log("=== 退出完成 ===");
         cl_log_sync();
