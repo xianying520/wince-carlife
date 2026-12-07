@@ -31,6 +31,9 @@ typedef uintptr_t ULONG_PTR;
 #include <sys/ioctl.h>
 #include <sys/select.h>
 #include <sys/socket.h>
+#include <sys/time.h>        /* gettimeofday —— adbproxy.c 的 adbp_now_ms 用。
+                            * Linux 上由 sys/select.h 间接带进来，cygwin/mingw
+                            * 不会，gcc 14+ 下缺它直接是 error 而不是警告。 */
 #include <sys/types.h>
 #include <unistd.h>
 #include <wchar.h>

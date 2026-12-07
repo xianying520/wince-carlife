@@ -136,7 +136,12 @@ typedef struct ce_h {
     pthread_t       th;
     pthread_mutex_t m;
     pthread_cond_t  c;
-    void         *(*fn)(void *);
+    /* ⚠ 线程函数的返回类型必须是 DWORD，不是 void *。
+     *   真机签名是 `DWORD WINAPI fn(LPVOID)`，被测源码（adbio_ce.c /
+     *   adbproxy.c）全都按这个写。以前这里声明成 `void *(*)(void *)`，
+     *   在 gcc 11 上只是 -Wincompatible-pointer-types 的警告，gcc 14+ 直接
+     *   是 error —— 本机 gcc 16 就编不过了。改成与真机一致。 */
+    DWORD        (*fn)(void *);
     void           *arg;
 } ce_h;
 
@@ -162,7 +167,7 @@ static inline void *ce_thread_main(void *p)
     return 0;
 }
 
-static inline HANDLE CreateThread(LPVOID a, DWORD b, void *(*fn)(void *),
+static inline HANDLE CreateThread(LPVOID a, DWORD b, DWORD (*fn)(void *),
                                   LPVOID arg, DWORD c, DWORD *tid)
 {
     ce_h *h = ce_new(CE_THREAD);

@@ -403,9 +403,44 @@ static int handle_msg(ADB *a, unsigned int cmd, unsigned int a0,
     case ADB_WRTE: {
         /* arg0 = 对端在这条通道上的 id，arg1 = 我们的 id */
         int ci = chan_by_local(a, a1);
-        if (ci >= 0)
+        ADB_CHAN *c = (ci >= 0) ? &a->ch[ci] : 0;
+        int take = 0;
+
+        /* ★★ 迟到的数据必须按「代」过滤，否则会错投到新连接上。
+         *
+         *   本端通道号（local_id）是「下标+1」，一条连接关掉后同一个号会被
+         *   下一条连接复用；而对端通道号（remote_id）是 adbd 自己发的，逐代
+         *   递增、从不复用。所以「旧代迟到的 WRTE」和「新代正常的 WRTE」
+         *   在 a1 上完全一样，只能靠 a0 区分。
+         *
+         *   现场症状（1 fps 快照轮询）：
+         *     下行 14880 字节 · recv 1 次 14880     ← 只有 JPEG，没有 HTTP 头
+         *     快照: 连接成功但只收到 0 字节，没有 HTTP 头
+         *   头那 100 多字节落在【上一代】的缓冲里被丢掉了，JPEG 落在新代上 ——
+         *   因为旧代的槽位在关闭后仍会 append（下面那条 ACK 照发），
+         *   而 adb_recv 对 closing 槽位一律返回 -2，数据就"确认了但没人收"。
+         *
+         *   remote_id < 0 时（OPEN 的 OKAY 还没到）无法校验，照旧收下：
+         *   adb_open 的等待循环里手机就可能已经开始推数据，丢了更糟。 */
+        if (c && !c->closing && c->remote_id < 0) {
+            take = 1;
+        } else if (c && !c->closing) {
+            if ((unsigned int)c->remote_id == a0) {
+                take = 1;
+            } else {
+                static int nstale;
+                if (nstale < 8) {
+                    nstale++;
+                    cl_log("ADB: 丢弃迟到数据（local=%u 收到 remote=%u，本代 remote=%d）",
+                           a1, a0, c->remote_id);
+                }
+            }
+        }
+        if (take)
             chan_append(a, ci, data, len);
         /* 收到就必须回 OKAY，否则对端不会再发 —— ADB 是严格应答式的。
+         * 即使是丢弃的迟到包也要回：不回会把对端那条（已废弃的）通道
+         * 永远卡在发送队列里，连带拖慢还活着的通道。
          * ⚠ 应答里的 arg0 直接用收到的 a0，不要用 c->remote_id：
          *   在 OPEN 刚发出、OKAY 还没回来的那段时间里 remote_id 还没有值，
          *   用它会把对端自己的通道号填错（-1）。a0 就是对端的通道号，
@@ -416,6 +451,13 @@ static int handle_msg(ADB *a, unsigned int cmd, unsigned int a0,
     case ADB_CLSE: {
         int ci = chan_by_local(a, a1);
         ADB_CHAN *c = (ci >= 0) ? &a->ch[ci] : 0;
+        /* ★ 未知通道的 CLSE 直接丢弃，【绝不能回一个 CLSE】。
+         *   CLSE 是「双方各自关闭」语义，给一条不存在的通道回关闭通知属于
+         *   协议违规；对端若照章回一条，两边就可能来回打到天亮。
+         *   现场表现：连接关闭后 ADB 上行被一串 24 字节的 CLSE 占满，
+         *   真正要走通的请求挤不进去（这颗驱动一次只能塞一个包）。 */
+        if (!c)
+            return 0;
         /* ⚠⚠ 通道号是复用的：一条 CLSE 的 a1 可能命中一条【刚占位、
          *   还没收到 OKAY】的新通道，而它实际是在确认上一条旧通道关闭。
          *   如果不加这个判断，新通道会被误标成 closed —— 之后 adb_send
@@ -465,9 +507,16 @@ static int handle_msg(ADB *a, unsigned int cmd, unsigned int a0,
         send_msg(a, ADB_CLSE, a0, a1, 0, 0);
         return 0;
     }
-    case ADB_OKAY:
+    case ADB_OKAY: {
+        /* 记账，别扔。谁读到这个包不确定（adb_pump 和 wait_okay 都会读），
+         * 但确认只有一次，扔了就没人再给。见 adb.h 里 okay_pending 的说明。 */
+        int ci = chan_by_local(a, a1);
+        if (ci >= 0 && a->ch[ci].okay_pending < 4096)
+            a->ch[ci].okay_pending++;
+        return 0;
+    }
     default:
-        return 0;      /* OKAY 由等待方自己消费，这里忽略 */
+        return 0;      /* 认证阶段的 AUTH / 未知命令，忽略 */
     }
 }
 
@@ -493,6 +542,16 @@ static int wait_okay(ADB *a, unsigned int local_id, int timeout_ms)
 
     if (!buf) return -1;
 
+    /* 先查账：这条应答可能已经被别的读路径（adb_pump / adb_open_poll）
+     * 提前读走并记在 okay_pending 里了。不查就会白等到超时。 */
+    {
+        int ci = chan_by_local(a, local_id);
+        if (ci >= 0 && a->ch[ci].okay_pending > 0) {
+            a->ch[ci].okay_pending--;
+            return 0;
+        }
+    }
+
     for (;;) {
         r = recv_msg(a, &cmd, &a0, &a1, buf, (int)a->maxdata + 64, &len, timeout_ms);
         if (r == 2) continue;          /* 超大包已丢弃，继续等 */
@@ -502,7 +561,13 @@ static int wait_okay(ADB *a, unsigned int local_id, int timeout_ms)
         if (cmd == ADB_OKAY) {
             if (a1 == local_id)
                 return 0;           /* 我们要等的那个 */
-            continue;               /* 别人的应答，忽略 */
+            /* 别人的应答：记账后继续等，绝不能扔（见 adb.h okay_pending）*/
+            {
+                int ci = chan_by_local(a, a1);
+                if (ci >= 0 && a->ch[ci].okay_pending < 4096)
+                    a->ch[ci].okay_pending++;
+            }
+            continue;
         }
         if (cmd == ADB_WRTE || cmd == ADB_CLSE) {
             r = handle_msg(a, cmd, a0, a1, buf, len);

@@ -66,6 +66,13 @@ static WCHAR     g_reason[192] = L"";
 static int       g_hitExit = 0;      /* ADB 失败原因，直接显示在屏幕上 */
 
 static int       g_fps = 0, g_fpsCount = 0;
+static int       g_forwardPort = 0;   /* ADB 把手机 8848 搬到车机本地的哪个端口。
+                                       * 0 = 还没建好（此时不冒充成功）。
+                                       * ⚠ 以前 touch_post 里硬编码 8848 —— 那是
+                                       *   手机上的端口号，车机上没有任何东西在
+                                       *   监听它，于是每次点屏幕都静默失败：
+                                       *   界面有反应、手机毫无动静，日志里
+                                       *   连一行错误都没有。 */
 static DWORD     g_fpsTick = 0;
 static int       g_frames = 0;
 static int       g_bpp = 16;
@@ -409,7 +416,13 @@ static int touch_post(const char *action, double nx, double ny)
     SOCKET s;
     struct sockaddr_in sa;
     char body[128], header[256];
-    int blen;
+    int blen, port;
+
+    /* ★ 必须发到【ADB 转发出来的本地端口】，不是手机的 8848。
+     *   8848 是手机上的端口号，车机本机上没有它 —— 以前硬编码它，
+     *   触摸包全部连不上，而 connect 失败又被静默吞掉，
+     *   现场表现是「画面能动、点屏幕没反应、日志里没有任何错误」。 */
+    port = (g_forwardPort > 0) ? g_forwardPort : 8848;
 
     if (nx < 0) nx = 0;
     if (nx > 1) nx = 1;
@@ -426,19 +439,21 @@ static int touch_post(const char *action, double nx, double ny)
 
     memset(&sa, 0, sizeof(sa));
     sa.sin_family = AF_INET;
-    sa.sin_port   = htons(8848);
+    sa.sin_port   = htons((unsigned short)port);
     sa.sin_addr.s_addr = inet_addr("127.0.0.1");
     if (connect(s, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
+        static int nfail;
+        if (nfail < 5) { nfail++; cl_log("触摸: 连不上转发端口 %d（失败 %d 次）", port, nfail); }
         closesocket(s);
         return -3;
     }
 
     snprintf(header, sizeof(header),
         "POST /touch HTTP/1.0\r\n"
-        "Host: 127.0.0.1:8848\r\n"
+        "Host: 127.0.0.1:%d\r\n"
         "Content-Type: application/json\r\n"
         "Content-Length: %d\r\n"
-        "Connection: close\r\n\r\n", blen);
+        "Connection: close\r\n\r\n", port, blen);
     send(s, header, (int)strlen(header), 0);
     send(s, body, blen, 0);
     closesocket(s);
@@ -581,6 +596,7 @@ static DWORD WINAPI worker(LPVOID param)
 
         if (rc == 0) {
             localPort = ports[0];
+            g_forwardPort = localPort;   /* 触摸回传要用它，别再用手机的 8848 */
             set_step(0, 2);
             set_step(1, 2);
             g_reason[0] = 0;

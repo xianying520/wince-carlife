@@ -678,6 +678,20 @@ static void conn_drive_open(int i)
                 return;
             }
             g_conn[i].open_try++;
+            /* ★ 重发之前必须先把【这一代】的通道关掉。
+             *
+             *   adb_open_begin 每次都会占一个新的槽位（ADB_MAX_CHAN 只有 8 个），
+             *   而旧的那条既没关、手机侧也还在等 —— 每重发一次就漏一格。
+             *   实测重发两三次之后，所有新连接都报
+             *     「开 ADB 通道失败（通道表满或写设备出错）」
+             *   然后整条转发永久失效，只有重启进程才恢复。
+             *   通道的 reuse 冷却期是 600ms，而这里重发的间隔是 8 秒，
+             *   所以关掉之后下一轮一定能把槽位拿回来。 */
+            ADBP_LOCK();
+            if (g_conn[i].chan > 0)
+                adb_close_chan(&g_adb, g_conn[i].chan);
+            ADBP_UNLOCK();
+            g_conn[i].chan = -1;
             g_conn[i].open_sent = 0;      /* 下一轮重发 OPEN */
             ADBP_LOG("   [转发] 等 OKAY 超时，重发 OPEN（第 %d 次）",
                      g_conn[i].open_try + 1);
