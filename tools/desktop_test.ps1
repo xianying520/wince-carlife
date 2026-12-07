@@ -26,7 +26,14 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$root = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
+$scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+$root = Split-Path -Parent $scriptDir
+# 也支持「把 exe + 假手机 + 本脚本放在同一个文件夹」的绿色包：
+# 那种情况下假手机就在脚本旁边，根目录应该按脚本所在目录算。
+if (-not (Test-Path (Join-Path $root "tools\fake_phone_8848.py")) -and
+    (Test-Path (Join-Path $scriptDir "fake_phone_8848.py"))) {
+    $root = $scriptDir
+}
 
 function Find-Adb {
     if ($Adb -and (Test-Path $Adb)) { return (Resolve-Path $Adb).Path }
@@ -44,9 +51,19 @@ function Find-Adb {
 function Find-Exe {
     if ($Exe -and (Test-Path $Exe)) { return (Resolve-Path $Exe).Path }
     foreach ($p in @(
+        (Join-Path $scriptDir "CarModeLiteDesktop.exe"),   # 绿色包：exe 和脚本同目录
         (Join-Path $root "build\CarModeLiteDesktop.exe"),
         (Join-Path $root "dist\CarModeLiteDesktop.exe"),
         "D:\deepseek\dist\desktop\CarModeLiteDesktop.exe"
+    )) { if (Test-Path $p) { return (Resolve-Path $p).Path } }
+    return $null
+}
+
+function Find-FakePhone {
+    foreach ($p in @(
+        (Join-Path $scriptDir "fake_phone_8848.py"),      # 绿色包
+        (Join-Path $root "tools\fake_phone_8848.py"),     # 仓库布局
+        (Join-Path $scriptDir "tools\fake_phone_8848.py")
     )) { if (Test-Path $p) { return (Resolve-Path $p).Path } }
     return $null
 }
@@ -101,7 +118,8 @@ if ($Fake) {
     }
     if (-not $pyExe) { Write-Host "找不到能用的 python（WindowsApps 里那个是占位程序，不算）" -ForegroundColor Red; exit 2 }
 
-    $script = Join-Path $root "tools\fake_phone_8848.py"
+    $script = Find-FakePhone
+    if (-not $script) { Write-Host "找不到 fake_phone_8848.py（绿色包里它应该和脚本同目录）" -ForegroundColor Red; exit 2 }
     Write-Host "启动假手机（$script），端口 $Port" -ForegroundColor Cyan
     $fakeErr = Join-Path $env:TEMP "carmode_fake_err.txt"
     $fakeArgs = @($pyPre) + @($script, "--port", "$Port")
