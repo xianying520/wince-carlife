@@ -74,6 +74,24 @@ static volatile LONG g_write_wanted;
 static HANDLE g_rdev;   /* 读用的重叠事件（懒创建）*/
 static HANDLE g_wev;    /* 写用的重叠事件（懒创建）*/
 
+/* 设备句柄能不能"当事件等"（有数据就置位）：-1 未知 / 1 可以 / 0 不行。
+ *
+ * ★ 为什么值得试：这颗驱动【不支持重叠读】（异步一读就返回错误 6），
+ *   CancelIo 也取不到，所以超时参数在同步 ReadFile 上完全无效 ——
+ *   没数据时一次读能卡 30~90 秒。而 adbproxy 的主循环是「先 flush 再读」
+ *   的串行结构，这一卡整条转发就停住：本地 accept 不做、待发数据不 flush、
+ *   统计也不更新。现场表现是「手机在推、车机没画面、拔线才吐出一帧」
+ *   （拔线让读返回，积压那一帧才被写出去）。
+ *
+ *   WinCE 的流设备驱动【有可能】把句柄做成可等待对象（有数据就置位），
+ *   那就能用 WaitForSingleObject 做有界读 —— 效果等同重叠 I/O，
+ *   却不需要驱动支持异步。成不成完全看这颗驱动，所以这里做成
+ *   「先探、成了就用、不成退回原样」，并把结论写进日志。
+ *   退回去时行为与现在完全一致，不会比现在更差。 */
+static volatile int g_waitable = -1;
+static volatile int g_wait_probes;   /* 连续"等超时"次数（用来判定不可等待）*/
+static volatile DWORD g_last_read_ms; /* 上一次阻塞读花了多少毫秒（判断"这颗驱动会不会卡"）*/
+
 static WCHAR  g_name[64];
 
 /* ── 诊断计数 ──
@@ -558,9 +576,54 @@ static int ce_read(void *ctx, unsigned char *buf, int len, int timeout_ms)
          *
          *   200ms 足够让「有数据时一次读干净」，又保证没数据时循环
          *   能按时转回来做别的（flush / accept / 统计）。 */
-        int rr = dev_read_bounded(g_h, buf, len,
-                                  (timeout_ms > 0) ? (DWORD)timeout_ms : 200u,
-                                  &got);
+        DWORD budget = (timeout_ms > 0) ? (DWORD)timeout_ms : 200u;
+        DWORD rstart = GetTickCount();
+        int rr;
+
+        /* ★★ 先问一句：这个句柄会不会「有数据就置位」？
+         *
+         *   会 → WaitForSingleObject 就是一颗免费的超时器：没数据时
+         *        200ms 就返回，主循环照常转（这正是要的效果）。
+         *   不会 → 退回原来的阻塞读，行为与之前完全一致。
+         *
+         *   ⚠ 只在「上一轮读真的卡过」时才开始试探。
+         *   驱动读得快（<=1 秒）时一次都不探，完全没有额外开销 ——
+         *   这让这颗慢驱动之外的机器一点行为变化都没有。
+         *
+         *   判定故意保守：
+         *     · 等到过一次 WAIT_OBJECT_0 → 永久认定可等待；
+         *     · 连续 3 次超时且一次都没等到过 → 认定不可等待，以后不再试；
+         *     · WaitForSingleObject 直接失败 → 立刻认定不可等待。
+         *   把"可等待"误判成"不可等待"只是白探 3 次（无害）；
+         *   反过来误判会让读永久挂住 —— 那正是现在这个毛病。 */
+        if (g_waitable != 0 && g_last_read_ms > 1000u) {
+            DWORD wr = WaitForSingleObject(g_h, budget);
+            if (wr == WAIT_OBJECT_0) {
+                if (g_waitable < 0) {
+                    g_waitable = 1;
+                    cl_log("ADB: 设备句柄可等待 —— 读超时生效（%u ms），不再一卡几十秒",
+                           (unsigned)budget);
+                }
+                /* 有数据了：下面这次阻塞读会立刻返回 */
+            } else if (wr == WAIT_TIMEOUT) {
+                if (g_waitable > 0)
+                    return 0;               /* 可等待且确实没数据：有界返回 */
+                g_wait_probes++;
+                if (g_wait_probes >= 3) {
+                    g_waitable = 0;
+                    cl_log("ADB: 设备句柄不可等待 —— 退回阻塞读（一次可能卡几十秒；"
+                           "这是驱动能力，不是程序错）");
+                }
+                /* 还没判定出来：继续走下面的阻塞读 */
+            } else {
+                g_waitable = 0;
+                cl_log("ADB: WaitForSingleObject 失败（%lu）—— 退回阻塞读",
+                       (unsigned long)wr);
+            }
+        }
+
+        rr = dev_read_bounded(g_h, buf, len, budget, &got);
+        g_last_read_ms = GetTickCount() - rstart;
         if (rr < 0) {
             g_last_err = GetLastError();
             g_err_read++;
@@ -1214,5 +1277,16 @@ void adbio_ce_reader_enable(void)
 {
     if (g_h == INVALID_HANDLE_VALUE) return;
     if (g_rthr) return;                 /* 已经在跑了 */
+    /* ★ 只有一个句柄时【绝不】启动读线程。
+     *   实测过：读线程一进去就长期占住 USB 管道，之后 24 字节的 OPEN
+     *   写都发不出去（手机端观众直接变 0，连 HTTP 请求都到不了）。
+     *   没有写专用句柄（g_hw）就不存在"读写并行"这回事。
+     *   真机上这条路径现在不启用（见 adbproxy.c 里那段说明），
+     *   这里的判断是最后一道保险，防止以后有人顺手把它打开。 */
+    if (g_hw == INVALID_HANDLE_VALUE) {
+        cl_log("ADB: 只有单个设备句柄，拒绝启动读线程（否则写会被读饿死）");
+        return;
+    }
     reader_start();
+    cl_log("ADB: 读线程已启动（读走主句柄，写走写专用句柄）");
 }
